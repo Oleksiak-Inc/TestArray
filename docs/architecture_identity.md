@@ -60,9 +60,8 @@ startup. The groups are not automatically assigned to ordinary users.
 project-membership scope.
 `platform_user_admin` is for account inspection and activation.
 `platform_access_admin` is for inspecting and assigning platform groups;
-`USER_GROUP_MEMBERS_WRITE` is a high-trust capability. Changes to `super`
-membership additionally require the actor to already belong to `super`, and
-the last active super administrator cannot be removed.
+`USER_GROUP_MEMBERS_WRITE` is a high-trust capability and intentionally permits
+assigning any seeded group, including `super`, to any user or to oneself.
 
 For the MVP, predefined platform groups and their permission grants are
 controlled by code and startup bootstrap. Ordinary users do not create or

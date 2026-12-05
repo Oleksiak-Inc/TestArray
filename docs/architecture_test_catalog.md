@@ -57,11 +57,12 @@ boundary:
   visibility follows run permissions; case/version content is included only
   when the reader independently has catalog visibility.
 
-`ProjectPermissionOperations` centralizes these suite-scope predicates. It
-provides visible-suite, visible-category, visible-case, and visible-version
-queries so catalog reads and execution operations apply the same ownership
-rule. Mutations independently recheck visibility and write scope; a prior
-query result is not authorization for a later operation.
+`ProjectPermissionQueries` provides project-scoped permission queries and
+checks. The catalog's `visibility_queries.py` module builds visible-suite,
+visible-category, visible-case, and visible-version queries using that
+collaborator, so catalog reads and execution operations apply the same
+ownership rule. Mutations independently recheck visibility and write scope; a
+prior query result is not authorization for a later operation.
 
 ## Catalog workflows
 

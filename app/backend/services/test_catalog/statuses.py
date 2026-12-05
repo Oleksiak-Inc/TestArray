@@ -10,12 +10,11 @@ from app.backend.schemas.test_catalog.status_sets import (
     StatusSetFilterParams,
     StatusSetResponse,
 )
-from app.backend.services.utils.service import BaseOperations
 from app.database.model.test_catalog.statuses import Statuses
 from app.database.model.test_catalog.status_sets import StatusSets
 
 
-class StatusesService(BaseOperations):
+class StatusesService:
     """Manage status sets; create and populate keep the first duplicate name.
 
     Their response includes only unique statuses and may be shorter than the
@@ -24,7 +23,7 @@ class StatusesService(BaseOperations):
     """
 
     def __init__(self, db: Session):
-        super().__init__(db)
+        self.db = db
 
     def query(
         self,

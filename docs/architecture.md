@@ -137,12 +137,13 @@ This sequence is approved and implemented for the current MVP surface.
 
 ### Shared project-scoped catalog visibility
 
-`ProjectPermissionOperations` is the shared service base for project
-permissions and project-scoped test-catalog visibility. It owns the common
-membership/role/permission predicates and the query builders that apply those
-predicates to suites, categories, cases, versions, and suite tips. Catalog
-services that need this behavior inherit from this base and use its query
-builders rather than reimplementing membership and visibility joins.
+`ProjectPermissionQueries` is a narrow collaborator for project-scoped
+permission queries. Services that need project authorization hold an instance
+and call its concrete query or requirement operations; they do not inherit a
+permission mixin. Catalog visibility is separate module-level query logic in
+`visibility_queries.py`, which receives that collaborator and applies its
+project permission query to suite, category, case, version, and suite-tip
+queries.
 
 The query-builder contract is:
 
@@ -164,12 +165,11 @@ grant in that project. The platform `TEST_CATALOG_READ` gate remains the
 API's responsibility. A visible suite's content is not partially filtered by
 case-level project scope.
 
-The base exposes query construction only; it does not commit, roll back, or
-start a separate transaction. The concrete service owns the complete
-operation and keeps its reads and writes in that operation's database
-transaction. This prevents a shared visibility layer from splitting service
-ownership or transaction boundaries. The root class is responsible for
-project-scoped visibility, not unrelated catalog behavior such as validation,
+The permission collaborator and visibility query functions do not commit,
+roll back, or start a separate transaction. The concrete service owns the
+complete operation and keeps its reads and writes in that operation's
+database transaction. The visibility module is limited to catalog
+authorization query construction, not unrelated behavior such as validation,
 version response mapping, or record creation.
 
 ## Python naming and abstraction

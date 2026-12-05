@@ -8,7 +8,6 @@ from app.backend.schemas.security.session import (
     SessionSecret,
     SessionValidationResponse,
 )
-from app.backend.services.utils.service import BaseOperations
 from app.database.model.security.sessions import Sessions
 from app.database.model.identity.users import Users
 from app.utils.security.session_tokens import hash_secret
@@ -20,9 +19,9 @@ class SessionValidationResult:
     session_id: int | None
 
 
-class SessionService(BaseOperations):
+class SessionService:
     def __init__(self, db: Session):
-        super().__init__(db)
+        self.db = db
 
     def revoke(self, session_secret: SessionSecret) -> SessionResponse | None:
         session_hash = hash_secret(session_secret.session_secret)
@@ -39,7 +38,8 @@ class SessionService(BaseOperations):
             return None
 
         session.ended_at = now
-        self.commit().refresh(session)
+        self.db.commit()
+        self.db.refresh(session)
         return SessionResponse(
             user_id=session.user_id,
             created_at=session.created_at,

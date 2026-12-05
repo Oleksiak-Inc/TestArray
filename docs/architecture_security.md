@@ -40,10 +40,9 @@ permissions remain separate route-level gates.
 Permission catalogs, definitions, and seed grants are bootstrapped at
 startup. The seeded `super` platform group has broad platform permissions.
 Other predefined platform groups separate account administration from
-platform-group administration. `USER_GROUP_MEMBERS_WRITE` permits managing
-ordinary group memberships, but changing `super` membership additionally
-requires the actor to already belong to `super`. The backend prevents removal
-of the last active super administrator and records membership changes in the
+platform-group administration. `USER_GROUP_MEMBERS_WRITE` is a high-trust
+permission: holders may assign any seeded group, including groups that
+increase their own permissions. Membership changes are recorded in the
 platform-admin audit log.
 Project roles are defined separately in
 [Projects architecture](./architecture_projects.md), with full-access
@@ -78,4 +77,5 @@ For domain-specific access rules, see:
 - [Platform authorization API](../app/backend/api/v1/identity/platform_authorization.py)
 - [Session service](../app/backend/services/security/session.py)
 - [Permission definitions](../app/backend/library/permissions_library.py)
-- [Project permission checks](../app/backend/services/utils/project_permission_operations.py)
+- [Project permission queries](../app/backend/services/utils/project_permissions.py)
+- [Catalog visibility queries](../app/backend/services/test_catalog/visibility_queries.py)

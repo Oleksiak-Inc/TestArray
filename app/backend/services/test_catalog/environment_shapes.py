@@ -3,6 +3,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from sqlalchemy import and_, or_, true
+from sqlalchemy.orm import Session
 
 from app.backend.schemas.test_catalog.environment_shapes import (
     EnvironmentShapeCreateRequest,
@@ -11,12 +12,14 @@ from app.backend.schemas.test_catalog.environment_shapes import (
     EnvironmentShapeResponse,
     EnvironmentShapeUpdateRequest,
 )
-from app.backend.services.utils.service import BaseOperations
 from app.database.model.test_catalog.environment_shapes import EnvironmentShapes
 from app.database.model.test_catalog.test_case_versions import TestCaseVersions
 
 
-class EnvironmentShapesService(BaseOperations):
+class EnvironmentShapesService:
+    def __init__(self, db: Session):
+        self.db = db
+
     @staticmethod
     def validate_contract(contract: dict[str, Any]) -> None:
         try:

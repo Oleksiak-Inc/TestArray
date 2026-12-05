@@ -1,14 +1,18 @@
+from sqlalchemy.orm import Session
+
 from app.backend.schemas.identity.platform_authorization import (
     PlatformAuthorizationRequest,
     PlatformAuthorizationResponse,
 )
-from app.backend.services.utils.service import BaseOperations
 from app.database.model.identity.platform_permissions import PlatformPermissions
 from app.database.model.identity.user_group_members import GroupsMembers
 from app.database.model.identity.user_group_permissions import GroupPermissions
 
 
-class PlatformAuthorizationService(BaseOperations):
+class PlatformAuthorizationService:
+    def __init__(self, db: Session):
+        self.db = db
+
     def permissions_for_user(self, user_id: int) -> list[str]:
         return [
             code

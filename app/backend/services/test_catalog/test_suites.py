@@ -16,8 +16,11 @@ from app.backend.schemas.test_catalog.test_suites import (
     TestSuiteResponse,
     TestSuiteSummaryResponse,
 )
-from app.backend.services.utils.project_permission_operations import (
-    ProjectPermissionOperations,
+from app.backend.services.utils.project_permissions import ProjectPermissionQueries
+from app.backend.services.test_catalog.visibility_queries import (
+    get_visible_suite,
+    require_suite_write,
+    visible_test_suites_query,
 )
 from app.database.model.projects.projects import Projects
 from app.database.model.test_catalog.categories import Categories
@@ -27,9 +30,10 @@ from app.database.model.test_catalog.test_cases import TestCases
 from app.database.model.test_catalog.test_suites import TestSuites
 
 
-class TestSuiteService(ProjectPermissionOperations):
+class TestSuiteService:
     def __init__(self, db: Session):
-        super().__init__(db)
+        self.db = db
+        self.project_permission_queries = ProjectPermissionQueries(db)
 
     def query(
         self,
@@ -44,7 +48,11 @@ class TestSuiteService(ProjectPermissionOperations):
 
         suite_rows = (
             self.apply_filters(
-                self.visible_test_suites_query(user_id),
+                visible_test_suites_query(
+                    self.db,
+                    self.project_permission_queries,
+                    user_id,
+                ),
                 queries,
             )
             .order_by(TestSuites.id)
@@ -191,7 +199,7 @@ class TestSuiteService(ProjectPermissionOperations):
             )
             if exists_project is None:
                 raise ValueError(f"Project does not exist: {request.project_id}")
-            self.require_project_permission(
+            self.project_permission_queries.require_projects(
                 {request.project_id},
                 request.user_id,
                 ProjectPermission.TEST_CATALOG_WRITE_SCOPED,
@@ -214,8 +222,13 @@ class TestSuiteService(ProjectPermissionOperations):
         self,
         request: TestSuiteDeleteServiceRequest,
     ) -> TestSuiteSummaryResponse:
-        suite = self.get_visible_suite(request.test_suite_id, request.user_id)
-        self.require_suite_write(suite, request.user_id)
+        suite = get_visible_suite(
+            self.db,
+            self.project_permission_queries,
+            request.test_suite_id,
+            request.user_id,
+        )
+        require_suite_write(suite, request.user_id, self.project_permission_queries)
         suite.active = False
         try:
             self.db.commit()

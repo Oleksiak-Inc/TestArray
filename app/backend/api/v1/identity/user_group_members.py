@@ -41,8 +41,6 @@ def assign_users_to_groups(
             actor_user_id=permission_check.user_id,
         )
         return assigned_groups
-    except PermissionError as e:
-        raise HTTPException(status_code=403, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -63,8 +61,6 @@ def remove_users_from_groups(
             actor_user_id=permission_check.user_id,
         )
         return removed_groups
-    except PermissionError as e:
-        raise HTTPException(status_code=403, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -86,8 +82,6 @@ def replace_user_groups(
             request.group_ids,
             actor_user_id=permission_check.user_id,
         )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

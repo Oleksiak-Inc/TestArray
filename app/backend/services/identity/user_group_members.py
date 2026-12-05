@@ -1,4 +1,5 @@
 from sqlalchemy import and_, or_, true, tuple_
+from sqlalchemy.orm import Session
 
 from app.backend.schemas.identity.user_group_members import (
     GroupMemberActionRequest,
@@ -9,64 +10,14 @@ from app.backend.schemas.identity.user_group_members import (
 from app.backend.services.identity.platform_admin_audit import (
     record_platform_admin_audit,
 )
-from app.backend.services.utils.service import BaseOperations
 from app.database.model.identity.user_group_members import GroupsMembers
 from app.database.model.identity.user_groups import UserGroups
 from app.database.model.identity.users import Users
 
 
-class UserGroupMembersService(BaseOperations):
-    def _super_group_id(self, *, lock: bool = False) -> int | None:
-        query = self.db.query(UserGroups.id).filter(UserGroups.name == "super")
-        if lock:
-            query = query.with_for_update()
-        row = query.one_or_none()
-        return row[0] if row else None
-
-    def _require_super_admin(
-        self,
-        actor_user_id: int,
-        super_group_id: int,
-    ) -> None:
-        actor_is_super_admin = (
-            self.db.query(GroupsMembers.user_id)
-            .filter(
-                GroupsMembers.user_id == actor_user_id,
-                GroupsMembers.group_id == super_group_id,
-            )
-            .first()
-            is not None
-        )
-        if not actor_is_super_admin:
-            raise PermissionError(
-                "Only a super administrator can change super group membership."
-            )
-
-    def _active_super_admin_ids(self, super_group_id: int) -> set[int]:
-        return {
-            user_id
-            for (user_id,) in (
-                self.db.query(Users.id)
-                .join(GroupsMembers, GroupsMembers.user_id == Users.id)
-                .filter(
-                    GroupsMembers.group_id == super_group_id,
-                    Users.active.is_(True),
-                )
-                .all()
-            )
-        }
-
-    def _prevent_removing_last_active_super_admin(
-        self,
-        super_group_id: int,
-        user_ids_to_remove: set[int],
-    ) -> None:
-        active_super_admin_ids = self._active_super_admin_ids(super_group_id)
-        if (
-            active_super_admin_ids
-            and active_super_admin_ids.issubset(user_ids_to_remove)
-        ):
-            raise ValueError("Cannot remove the last active super administrator.")
+class UserGroupMembersService:
+    def __init__(self, db: Session):
+        self.db = db
 
     def _group_snapshots(
         self,
@@ -198,12 +149,6 @@ class UserGroupMembersService(BaseOperations):
         if group_ids - existing_group_ids:
             raise ValueError("No user groups found.")
 
-        super_group_id = self._super_group_id()
-        if super_group_id in group_ids:
-            super_group_id = self._super_group_id(lock=True)
-            if super_group_id is not None:
-                self._require_super_admin(actor_user_id, super_group_id)
-
         requested_pairs = {
             (action.user_id, action.group_id)
             for action in actions
@@ -229,7 +174,7 @@ class UserGroupMembersService(BaseOperations):
             if pair in seen_pairs or pair in existing_pairs:
                 continue
             seen_pairs.add(pair)
-            self.add(
+            self.db.add(
                 GroupsMembers(
                     user_id=action.user_id,
                     group_id=action.group_id,
@@ -247,7 +192,7 @@ class UserGroupMembersService(BaseOperations):
             before=before,
             after=self._group_snapshots(user_ids),
         )
-        self.commit()
+        self.db.commit()
         return assigned_groups
 
     def remove(
@@ -273,25 +218,6 @@ class UserGroupMembersService(BaseOperations):
             .with_for_update()
             .all()
         )
-        requested_super_user_ids: set[int] = set()
-        super_group_id = self._super_group_id()
-        if (
-            super_group_id is not None
-            and any(group_id == super_group_id for _, group_id in requested_pairs)
-        ):
-            super_group_id = self._super_group_id(lock=True)
-            if super_group_id is not None:
-                self._require_super_admin(actor_user_id, super_group_id)
-                requested_super_user_ids = {
-                    user_id
-                    for user_id, group_id in requested_pairs
-                    if group_id == super_group_id
-                }
-                self._prevent_removing_last_active_super_admin(
-                    super_group_id,
-                    requested_super_user_ids,
-                )
-
         existing_assignments = (
             self.db.query(GroupsMembers)
             .filter(
@@ -315,7 +241,7 @@ class UserGroupMembersService(BaseOperations):
             assignment = assignments_by_pair.get((user_id, group_id))
             if assignment is None:
                 continue
-            self.delete(assignment)
+            self.db.delete(assignment)
             removed_groups.append(
                 GroupMemberResponse(user_id=user_id, group_id=group_id)
             )
@@ -325,7 +251,7 @@ class UserGroupMembersService(BaseOperations):
             before=before,
             after=self._group_snapshots(user_ids),
         )
-        self.commit()
+        self.db.commit()
         return removed_groups
 
     def replace_user_groups(
@@ -363,21 +289,6 @@ class UserGroupMembersService(BaseOperations):
             .filter(GroupsMembers.user_id == user_id)
             .all()
         }
-        super_group_id = self._super_group_id()
-        if (
-            super_group_id is not None
-            and (super_group_id in current_group_ids)
-            != (super_group_id in requested_group_ids)
-        ):
-            super_group_id = self._super_group_id(lock=True)
-            if super_group_id is not None:
-                self._require_super_admin(actor_user_id, super_group_id)
-                if super_group_id in current_group_ids:
-                    self._prevent_removing_last_active_super_admin(
-                        super_group_id,
-                        {user_id},
-                    )
-
         for assignment in (
             self.db.query(GroupsMembers)
             .filter(
@@ -398,7 +309,7 @@ class UserGroupMembersService(BaseOperations):
             before=before,
             after=self._group_snapshots({user_id}),
         )
-        self.commit()
+        self.db.commit()
         return [
             GroupMemberResponse(user_id=user_id, group_id=group_id)
             for group_id in sorted(requested_group_ids)

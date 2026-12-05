@@ -15,7 +15,7 @@ from app.backend.schemas.test_catalog.test_suites import (
     TestSuiteSummaryResponse,
 )
 from app.backend.services.test_catalog.test_suites import TestSuiteService
-from app.backend.services.utils.project_permission_operations import (
+from app.backend.services.utils.project_permissions import (
     ProjectPermissionDenied,
 )
 from app.database.session import get_db

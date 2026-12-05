@@ -1,10 +1,10 @@
 #system imports
 from sqlalchemy import and_, func, or_, true
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 #app imports
 from app.utils.security.password import PasswordHasher
-from app.backend.services.utils.service import BaseOperations
 from app.database.model.identity.users import Users
 from app.backend.schemas.identity.user import (
     UserCreateRequest,
@@ -14,7 +14,10 @@ from app.backend.schemas.identity.user import (
     UserResponse,
 )
 
-class UserService(BaseOperations):
+class UserService:
+    def __init__(self, db: Session):
+        self.db = db
+
     def search_by_email_prefix(
         self,
         email_prefix: str,
@@ -123,9 +126,10 @@ class UserService(BaseOperations):
         )
         
         try:
-            self.add(user).commit()
+            self.db.add(user)
+            self.db.commit()
         except IntegrityError as exc:
-            self.rollback()
+            self.db.rollback()
             raise ValueError(f"User with email '{email}' already exists.") from exc
         
         return UserResponse(
@@ -147,7 +151,7 @@ class UserService(BaseOperations):
         for field, value in update_data.items():
             setattr(user, field, value)
 
-        self.commit()
+        self.db.commit()
 
         return UserResponse(
             id=user.id,
@@ -165,7 +169,7 @@ class UserService(BaseOperations):
             raise ValueError("User not found.")
 
         user.password = PasswordHasher.hash(password_update.password)
-        self.commit()
+        self.db.commit()
 
         return UserResponse(
             id=user.id,

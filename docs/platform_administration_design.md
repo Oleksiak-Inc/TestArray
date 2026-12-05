@@ -21,6 +21,8 @@ code.
   administrator without exposing a bootstrap endpoint in the API.
 - Keep platform group assignment understandable as a high-trust
   administrative capability.
+- Treat `super` as a temporary bootstrap group, not as a permanent special
+  case in membership-administration policy.
 
 ### Non-goals
 
@@ -178,25 +180,23 @@ other callers. The replacement endpoint accepts `user_id` and the complete
 
 ## Group-administration trust model
 
-### Enforced MVP policy
+### Accepted MVP policy
 
 `USER_GROUP_MEMBERS_WRITE` is a high-trust administrative permission.
-An actor with this permission may manage ordinary seeded group memberships.
-Only a user who already belongs to `super` may add or remove `super`
-membership. The check is enforced by the backend on add, remove, and full
-replacement operations; frontend controls are not an authorization boundary.
-The backend serializes changes to the `super` membership and rejects removal
-of the last active super administrator.
+An actor with this permission may assign any seeded group, including `super`,
+to any user or to themselves. The backend checks the permission; the
+frontend does not restrict which groups may be selected.
 
 ### Consequences and safeguards
 
-- A group administrator cannot grant `super` to themselves or another user
-  unless they already belong to `super`.
-- A super administrator may grant or remove `super` membership, but cannot
-  remove the final active super administrator.
+- A principal with `USER_GROUP_MEMBERS_WRITE` can increase their own access
+  by assigning themselves another group. This is accepted for the MVP.
 - All group membership changes are auditable: actor, target user,
   timestamp, and before/after group sets. This is a recommended operational
   safeguard, not a replacement for authorization.
+- Removing the last active human account with group-management authority is
+  allowed under the trusted-admin policy; the change is recorded in the audit
+  log.
 - Group grants remain code-defined and synchronized at startup. The
   management UI never edits the permissions attached to a group.
 - Group permission summaries are display information; backend checks remain
@@ -209,14 +209,12 @@ capabilities:
 
 - Account administrators can inspect users and activate accounts.
 - Access administrators can inspect groups and group memberships, and assign
-  ordinary groups. Only existing super administrators can change `super`
-  membership.
+  any predefined group, including `super`.
 
 The seeded `platform_user_admin` group has `USER_READ` and `USER_ACTIVATE`.
 The seeded `platform_access_admin` group has `USER_READ`, `USER_GROUP_READ`,
 `USER_GROUP_MEMBERS_READ`, and `USER_GROUP_MEMBERS_WRITE`. Backend route gates
-and the additional super-membership rule remain authoritative regardless of
-the frontend controls.
+remain authoritative regardless of the frontend controls.
 
 `USER_WRITE` remains a separate capability for creating accounts through the
 existing API. The initial Admin UI described here does not require a
@@ -309,9 +307,8 @@ complete because they must insert the same singleton row in their transaction.
    current user has `USER_ACTIVATE`, and the backend enforces that gate.
 4. **Audit safeguards:** activation, group membership changes, and bootstrap
    are written to `platform_admin_audits` with actor/target and state changes
-   in the same transaction. Changes to `super` membership are restricted to
-   existing super administrators, and the final active super administrator
-   cannot be removed.
+   in the same transaction. Group assignment remains a high-trust permission,
+   including the ability to assign `super`.
 5. **Admin frontend:** the Admin landing page links to Users; the user list
    includes activation and a per-user group wizard with the project-member
    two-list selector pattern. UI permissions affect visibility only.
@@ -331,12 +328,12 @@ complete because they must insert the same singleton row in their transaction.
 | Frontend permission use | Approved: use for navigation and control visibility only; backend always rechecks. |
 | Admin page scope | Approved: Admin landing page with Users entry; user list, inactive-account activation action, selected-user group wizard. |
 | Group-permission editing | Out of scope; group grants remain code-defined. |
-| Group assignment authority | Updated safeguard: `USER_GROUP_MEMBERS_WRITE` manages ordinary groups; only an existing `super` member may change `super` membership, and the final active super administrator is protected. |
+| Group assignment authority | Approved MVP trade-off: a trusted administrator with `USER_GROUP_MEMBERS_WRITE` may assign any group, including `super` and to themselves. |
 | Account vs access administration | Implemented split: `platform_user_admin` has `USER_READ` and `USER_ACTIVATE`; `platform_access_admin` has user/group/membership read and membership-write capabilities. |
 | Existing system account | Clarified: inactive and passwordless; it is not the first human user and does not conflict with human bootstrap. |
 | First human administrator | Approved direction: one-time backend CLI, secret validation, standard user flow, auto-activation, `super` assignment, durable one-time guard. |
 | Durable audit | Implemented with `platform_admin_audits`; records actor, target, action and before/after state, never credentials. |
-| Prevent removal of last active super administrator | Enforced: super membership changes require an existing super administrator, and the final active super administrator cannot be removed. |
+| Prevent removal of last active access administrator | Trusted-admin policy: allow changes, including removal of own/last admin group; record the before/after state. |
 | Bootstrap marker schema and recovery procedure | Implemented as a singleton database marker; after successful setup remove the token from the environment and restart the backend. |
 
 ## Related source locations

@@ -37,9 +37,12 @@ from app.backend.schemas.test_execution.runs import (
     ExecutionUpdateServiceRequest,
     RunTestCaseVersionResponse,
 )
-from app.backend.services.utils.project_permission_operations import (
+from app.backend.services.utils.project_permissions import (
     ProjectPermissionDenied,
-    ProjectPermissionOperations,
+    ProjectPermissionQueries,
+)
+from app.backend.services.test_catalog.visibility_queries import (
+    visible_test_case_versions_query,
 )
 from app.database.model.identity.users import Users
 from app.database.model.test_execution.attachments import Attachments
@@ -67,9 +70,10 @@ class AttachmentTooLargeError(ValueError):
     """Raised when an uploaded attachment exceeds the configured size."""
 
 
-class ExecutionService(ProjectPermissionOperations):
+class ExecutionService:
     def __init__(self, db: Session):
-        super().__init__(db)
+        self.db = db
+        self.project_permission_queries = ProjectPermissionQueries(db)
 
     def latest_revision(self, execution_id: int) -> ExecutionRevisions:
         revision = (
@@ -138,7 +142,7 @@ class ExecutionService(ProjectPermissionOperations):
         execution_id: int,
         user_id: int,
     ) -> tuple[Executions, Runs]:
-        accessible_project_ids = self.get_project_permission_query(
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
             user_id=user_id,
             permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
@@ -183,7 +187,7 @@ class ExecutionService(ProjectPermissionOperations):
         self,
         request: ExecutionGetServiceRequest,
     ) -> list[ExecutionGetResponse]:
-        accessible_project_ids = self.get_project_permission_query(
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
             user_id=request.user_id,
             permission=ProjectPermission.TEST_EXECUTION_READ_SCOPED,
         )
@@ -251,7 +255,11 @@ class ExecutionService(ProjectPermissionOperations):
             assigned_to_email,
         ) = execution_row
         visible_version = (
-            self.visible_test_case_versions_query(request.user_id)
+            visible_test_case_versions_query(
+                self.db,
+                self.project_permission_queries,
+                request.user_id,
+            )
             .filter(TestCaseVersions.id == version.id)
             .options(
                 joinedload(TestCaseVersions.environment_shape),
@@ -468,7 +476,7 @@ class ExecutionService(ProjectPermissionOperations):
         if not request.queries:
             return []
 
-        accessible_project_ids = self.get_project_permission_query(
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
             user_id=request.user_id,
             permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
@@ -498,7 +506,7 @@ class ExecutionService(ProjectPermissionOperations):
         self,
         request: ExecutionAssignmentServiceRequest,
     ) -> list[ExecutionAssignmentResponse]:
-        accessible_project_ids = self.get_project_permission_query(
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
             user_id=request.user_id,
             permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
@@ -702,7 +710,7 @@ class ExecutionService(ProjectPermissionOperations):
         self,
         request: ExecutionAttachmentDownloadServiceRequest,
     ) -> ExecutionAttachmentDownloadResponse:
-        accessible_project_ids = self.get_project_permission_query(
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
             user_id=request.user_id,
             permission=ProjectPermission.TEST_EXECUTION_READ_SCOPED,
         )
@@ -984,7 +992,7 @@ class ExecutionService(ProjectPermissionOperations):
         self,
         request: ExecutionHistoryQueryServiceRequest,
     ) -> list[ExecutionHistoryResponse]:
-        accessible_project_ids = self.get_project_permission_query(
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
             user_id=request.user_id,
             permission=ProjectPermission.TEST_EXECUTION_READ_SCOPED,
         )

@@ -1,4 +1,5 @@
 from sqlalchemy import and_, or_, true, tuple_
+from sqlalchemy.orm import Session
 
 from app.backend.library.permissions_library import ProjectPermission
 from app.backend.schemas.projects.project_members import (
@@ -8,16 +9,18 @@ from app.backend.schemas.projects.project_members import (
     ProjectMemberResponse,
     ProjectMemberRolesUpdateServiceRequest,
 )
-from app.backend.services.utils.project_permission_operations import (
-    ProjectPermissionOperations,
-)
+from app.backend.services.utils.project_permissions import ProjectPermissionQueries
 from app.database.model.identity.users import Users
 from app.database.model.projects.project_members import ProjectMembers
 from app.database.model.projects.project_roles import ProjectRoles
 from app.database.model.projects.projects import Projects
 
 
-class ProjectMembersService(ProjectPermissionOperations):
+class ProjectMembersService:
+    def __init__(self, db: Session):
+        self.db = db
+        self.project_permission_queries = ProjectPermissionQueries(db)
+
     def query(
         self,
         queries: list[ProjectMemberFilterParams],
@@ -29,7 +32,7 @@ class ProjectMembersService(ProjectPermissionOperations):
         if not queries:
             return []
 
-        allowed_projects = self.get_project_permission_query(
+        allowed_projects = self.project_permission_queries.projects_with_permission(
             user_id=requester_id,
             permission=ProjectPermission.PROJECT_MEMBER_READ_SCOPED,
         )
@@ -123,7 +126,7 @@ class ProjectMembersService(ProjectPermissionOperations):
         if role_ids - existing_role_ids:
             raise ValueError("No project roles found.")
 
-        self.require_project_permission(
+        self.project_permission_queries.require_projects(
             project_ids,
             request.requester_id,
             ProjectPermission.PROJECT_MEMBER_WRITE_SCOPED,
@@ -209,7 +212,7 @@ class ProjectMembersService(ProjectPermissionOperations):
         if requested_role_ids - existing_role_ids:
             raise ValueError("No project roles found.")
 
-        self.require_project_permission(
+        self.project_permission_queries.require_projects(
             {request.project_id},
             request.requester_id,
             ProjectPermission.PROJECT_MEMBER_WRITE_SCOPED,

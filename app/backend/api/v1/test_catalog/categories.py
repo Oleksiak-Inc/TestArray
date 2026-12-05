@@ -12,7 +12,7 @@ from app.backend.schemas.test_catalog.categories import (
     CategoryResponse,
 )
 from app.backend.services.test_catalog.categories import CategoryService
-from app.backend.services.utils.project_permission_operations import (
+from app.backend.services.utils.project_permissions import (
     ProjectPermissionDenied,
 )
 from app.database.session import get_db

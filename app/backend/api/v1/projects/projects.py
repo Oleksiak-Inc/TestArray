@@ -15,7 +15,7 @@ from app.database.session import get_db
 from app.backend.schemas.identity.platform_authorization import PlatformAuthorizationResponse
 from app.backend.api.v1.identity.platform_authorization import has_permission
 from app.backend.library.permissions_library import PlatformPermission
-from app.backend.services.utils.project_permission_operations import (
+from app.backend.services.utils.project_permissions import (
     ProjectPermissionDenied,
 )
 

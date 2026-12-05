@@ -1,6 +1,6 @@
 from sqlalchemy import and_, exists, or_, true
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import aliased, joinedload
+from sqlalchemy.orm import Session, aliased, joinedload
 
 from app.backend.schemas.test_catalog.test_case_versions import (
     TestCaseRollbackServiceRequest,
@@ -18,8 +18,14 @@ from app.backend.schemas.test_catalog.test_cases import (
     TestCaseVersionDeleteServiceRequest,
     TestCaseVersionDeleteResponse,
 )
-from app.backend.services.utils.project_permission_operations import (
-    ProjectPermissionOperations,
+from app.backend.services.utils.project_permissions import ProjectPermissionQueries
+from app.backend.services.test_catalog.visibility_queries import (
+    get_visible_suite,
+    require_case_write,
+    require_suite_write,
+    visible_categories_query,
+    visible_test_case_versions_query,
+    visible_test_cases_query,
 )
 from app.database.model.projects.projects import Projects
 from app.database.model.test_catalog.categories import Categories
@@ -31,11 +37,20 @@ from app.database.model.test_catalog.test_suites import TestSuites
 from app.database.model.test_execution.executions import Executions
 
 
-class TestCaseService(ProjectPermissionOperations):
+class TestCaseService:
+    def __init__(self, db: Session):
+        self.db = db
+        self.project_permission_queries = ProjectPermissionQueries(db)
+
     def create(self, request: TestCaseCreateServiceRequest) -> TestCaseQueryResponse:
         category = self.get_visible_category(request.category_id, request.user_id)
-        suite = self.get_visible_suite(category.test_suite_id, request.user_id)
-        self.require_suite_write(suite, request.user_id)
+        suite = get_visible_suite(
+            self.db,
+            self.project_permission_queries,
+            category.test_suite_id,
+            request.user_id,
+        )
+        require_suite_write(suite, request.user_id, self.project_permission_queries)
         self.require_status_set(request.status_set_id)
         version_request = request.initial_version
         self.require_environment_shape(version_request.environment_shape_id)
@@ -128,7 +143,11 @@ class TestCaseService(ProjectPermissionOperations):
             .join(StatusSets, StatusSets.id == TestCaseVersions.status_set_id)
             .filter(
                 TestCases.id.in_(
-                    self.visible_test_cases_query(user_id).with_entities(
+                    visible_test_cases_query(
+                        self.db,
+                        self.project_permission_queries,
+                        user_id,
+                    ).with_entities(
                         TestCases.id
                     )
                 ),
@@ -195,7 +214,12 @@ class TestCaseService(ProjectPermissionOperations):
         request: TestCaseVersionUpdateServiceRequest,
     ) -> TestCaseVersionResponse:
         test_case = self.get_visible_case(request.test_case_id, request.user_id)
-        self.require_case_write(test_case, request.user_id)
+        require_case_write(
+            self.db,
+            test_case,
+            request.user_id,
+            self.project_permission_queries,
+        )
         parent = self.get_tip(test_case.id)
         if parent is None or parent.id != request.parent_version_id:
             raise ValueError("Only the current test case version can be edited.")
@@ -260,7 +284,12 @@ class TestCaseService(ProjectPermissionOperations):
         request: TestCaseCategoryUpdateServiceRequest,
     ) -> TestCaseQueryResponse:
         test_case = self.get_visible_case(request.test_case_id, request.user_id)
-        self.require_case_write(test_case, request.user_id)
+        require_case_write(
+            self.db,
+            test_case,
+            request.user_id,
+            self.project_permission_queries,
+        )
         if self.case_has_executions(test_case.id):
             raise ValueError(
                 "A test case with executions cannot change category; fork it instead."
@@ -269,11 +298,17 @@ class TestCaseService(ProjectPermissionOperations):
             request.category_id,
             request.user_id,
         )
-        destination_suite = self.get_visible_suite(
+        destination_suite = get_visible_suite(
+            self.db,
+            self.project_permission_queries,
             destination.test_suite_id,
             request.user_id,
         )
-        self.require_suite_write(destination_suite, request.user_id)
+        require_suite_write(
+            destination_suite,
+            request.user_id,
+            self.project_permission_queries,
+        )
         try:
             test_case.category_id = destination.id
             self.db.commit()
@@ -299,7 +334,11 @@ class TestCaseService(ProjectPermissionOperations):
         if locked_source_case_id is None:
             raise ValueError("Source version does not exist or is not visible.")
         source = (
-            self.visible_test_case_versions_query(request.user_id)
+            visible_test_case_versions_query(
+                self.db,
+                self.project_permission_queries,
+                request.user_id,
+            )
             .filter(TestCaseVersions.id == request.source_version_id)
             .options(joinedload(TestCaseVersions.environment_shape))
             .first()
@@ -310,11 +349,17 @@ class TestCaseService(ProjectPermissionOperations):
             request.category_id,
             request.user_id,
         )
-        destination_suite = self.get_visible_suite(
+        destination_suite = get_visible_suite(
+            self.db,
+            self.project_permission_queries,
             destination.test_suite_id,
             request.user_id,
         )
-        self.require_suite_write(destination_suite, request.user_id)
+        require_suite_write(
+            destination_suite,
+            request.user_id,
+            self.project_permission_queries,
+        )
         test_case = TestCases(category_id=destination.id)
         try:
             self.db.add(test_case)
@@ -343,7 +388,12 @@ class TestCaseService(ProjectPermissionOperations):
         request: TestCaseRollbackServiceRequest,
     ) -> TestCaseVersionResponse:
         test_case = self.get_visible_case(request.test_case_id, request.user_id)
-        self.require_case_write(test_case, request.user_id)
+        require_case_write(
+            self.db,
+            test_case,
+            request.user_id,
+            self.project_permission_queries,
+        )
         history = self.ordered_history(request.test_case_id)
         version_ids = [version.id for version in history]
         if request.version_id not in version_ids:
@@ -393,7 +443,12 @@ class TestCaseService(ProjectPermissionOperations):
         request: TestCaseVersionDeleteServiceRequest,
     ) -> TestCaseVersionDeleteResponse:
         test_case = self.get_visible_case(request.test_case_id, request.user_id)
-        self.require_case_write(test_case, request.user_id)
+        require_case_write(
+            self.db,
+            test_case,
+            request.user_id,
+            self.project_permission_queries,
+        )
         tip = self.get_tip(test_case.id)
         if tip is None or tip.id != request.version_id:
             raise ValueError("Only the current test case version can be deleted.")
@@ -423,7 +478,12 @@ class TestCaseService(ProjectPermissionOperations):
         request: TestCaseDeleteServiceRequest,
     ) -> TestCaseDeleteResponse:
         test_case = self.get_visible_case(request.test_case_id, request.user_id)
-        self.require_case_write(test_case, request.user_id)
+        require_case_write(
+            self.db,
+            test_case,
+            request.user_id,
+            self.project_permission_queries,
+        )
         if self.case_has_executions(test_case.id):
             raise ValueError("A test case with executions cannot be deleted.")
         history = self.ordered_history(test_case.id)
@@ -442,7 +502,11 @@ class TestCaseService(ProjectPermissionOperations):
         return TestCaseDeleteResponse(test_case_id=request.test_case_id)
 
     def get_visible_case(self, test_case_id: int, user_id: int) -> TestCases:
-        visible_ids = self.visible_test_cases_query(user_id).with_entities(
+        visible_ids = visible_test_cases_query(
+            self.db,
+            self.project_permission_queries,
+            user_id,
+        ).with_entities(
             TestCases.id
         )
         test_case = (
@@ -459,7 +523,11 @@ class TestCaseService(ProjectPermissionOperations):
         return test_case
 
     def get_visible_category(self, category_id: int, user_id: int) -> Categories:
-        visible_category_ids = self.visible_categories_query(user_id).with_entities(
+        visible_category_ids = visible_categories_query(
+            self.db,
+            self.project_permission_queries,
+            user_id,
+        ).with_entities(
             Categories.id
         )
         category = (

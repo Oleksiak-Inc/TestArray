@@ -58,7 +58,7 @@ from app.backend.services.test_execution.executions import (
     ExecutionService,
 )
 from app.backend.services.test_execution.runs import RunService
-from app.backend.services.utils.project_permission_operations import (
+from app.backend.services.utils.project_permissions import (
     ProjectPermissionDenied,
 )
 from app.database.session import get_db
@@ -276,7 +276,7 @@ def get_execution_attachments(
     limit: int = Query(default=50, gt=0, le=500),
     db: Session = Depends(get_db),
     permission_check: PlatformAuthorizationResponse = Depends(
-        has_permission(permission=PlatformPermission.TEST_EXECUTION_WRITE)
+        has_permission(permission=PlatformPermission.TEST_EXECUTION_READ)
     ),
 ) -> list[ExecutionAttachmentResponse]:
     return ExecutionService(db).get_attachments(

@@ -30,7 +30,7 @@ from app.backend.schemas.test_catalog.test_cases import (
     TestCaseVersionDeleteResponse,
 )
 from app.backend.services.test_catalog.test_cases import TestCaseService
-from app.backend.services.utils.project_permission_operations import (
+from app.backend.services.utils.project_permissions import (
     ProjectPermissionDenied,
 )
 from app.database.session import get_db

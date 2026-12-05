@@ -1,6 +1,8 @@
 # System imports
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy.orm import Session
+
 # App imports
 from app.backend.schemas.identity.authentication import LoginRequest
 from app.backend.schemas.security.session import (
@@ -8,14 +10,16 @@ from app.backend.schemas.security.session import (
     SessionResponse,
     SessionSecret,
 )
-from app.backend.services.utils.service import BaseOperations
 from app.database.model.identity.users import Users
 from app.database.model.security.sessions import Sessions
 from app.utils.config import settings
 from app.utils.security.password import PasswordHasher
 from app.utils.security.session_tokens import generate_secret, hash_secret
 
-class AuthenticationService(BaseOperations):
+class AuthenticationService:
+    def __init__(self, db: Session):
+        self.db = db
+
     def login(
         self,
         login_data: LoginRequest,
@@ -51,9 +55,9 @@ class AuthenticationService(BaseOperations):
             )
             self.db.add(session)
             user.last_login_at = datetime.now(timezone.utc)
-            self.commit()
+            self.db.commit()
         except Exception:
-            self.rollback()
+            self.db.rollback()
             raise
 
         return LoginResponse(

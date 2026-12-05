@@ -21,7 +21,7 @@ from app.backend.schemas.projects.project_roles import (
 )
 from app.backend.services.projects.project_members import ProjectMembersService
 from app.backend.services.projects.project_roles import ProjectRoleService
-from app.backend.services.utils.project_permission_operations import (
+from app.backend.services.utils.project_permissions import (
     ProjectPermissionDenied,
 )
 from app.database.session import get_db

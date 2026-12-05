@@ -22,9 +22,12 @@ from app.backend.schemas.test_execution.runs import (
     RunStartServiceRequest,
     RunTestCaseVersionResponse,
 )
-from app.backend.services.utils.project_permission_operations import (
+from app.backend.services.utils.project_permissions import (
     ProjectPermissionDenied,
-    ProjectPermissionOperations,
+    ProjectPermissionQueries,
+)
+from app.backend.services.test_catalog.visibility_queries import (
+    visible_test_case_versions_query,
 )
 from app.backend.services.test_execution.executions import ExecutionService
 
@@ -41,9 +44,10 @@ from app.database.model.test_execution.execution_revisions import (
 from app.database.model.test_execution.runs import Runs
 
 
-class RunService(ProjectPermissionOperations):
+class RunService:
     def __init__(self, db: Session):
-        super().__init__(db)
+        self.db = db
+        self.project_permission_queries = ProjectPermissionQueries(db)
 
     def build_execution_data(
         self,
@@ -68,7 +72,11 @@ class RunService(ProjectPermissionOperations):
             ).with_for_update().all()
 
         versions = (
-            self.visible_test_case_versions_query(request.user_id)
+            visible_test_case_versions_query(
+                self.db,
+                self.project_permission_queries,
+                request.user_id,
+            )
             .filter(TestCaseVersions.id.in_(requested_version_ids))
             .options(
                 joinedload(TestCaseVersions.test_case)
@@ -89,7 +97,7 @@ class RunService(ProjectPermissionOperations):
             for version in versions
             if version.test_case.category.test_suite.project_id is not None
         }
-        self.require_project_permission(
+        self.project_permission_queries.require_projects(
             restricted_project_ids,
             request.user_id,
             ProjectPermission.TEST_CATALOG_READ_SCOPED,
@@ -121,7 +129,7 @@ class RunService(ProjectPermissionOperations):
         return RunExecutionBuildServiceResponse(executions=execution_data)
 
     def create(self, request: RunCreateServiceRequest) -> RunCreateResponse:
-        self.require_project_permission(
+        self.project_permission_queries.require_projects(
             {request.run.project_id},
             request.user_id,
             ProjectPermission.TEST_EXECUTION_SETUP_WRITE_SCOPED,
@@ -187,7 +195,7 @@ class RunService(ProjectPermissionOperations):
         self,
         request: RunPopulateServiceRequest,
     ) -> RunPopulateResponse:
-        accessible_project_ids = self.get_project_permission_query(
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
             user_id=request.user_id,
             permission=ProjectPermission.TEST_EXECUTION_SETUP_WRITE_SCOPED,
         )
@@ -254,7 +262,7 @@ class RunService(ProjectPermissionOperations):
         if not request.queries:
             return []
 
-        accessible_project_ids = self.get_project_permission_query(
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
             user_id=request.user_id,
             permission=ProjectPermission.TEST_EXECUTION_READ_SCOPED,
         )
@@ -326,7 +334,11 @@ class RunService(ProjectPermissionOperations):
             for _, version, _, _, _, _, _ in execution_rows
         }
         visible_versions = (
-            self.visible_test_case_versions_query(request.user_id)
+            visible_test_case_versions_query(
+                self.db,
+                self.project_permission_queries,
+                request.user_id,
+            )
             .filter(TestCaseVersions.id.in_(version_ids))
             .options(
                 joinedload(TestCaseVersions.environment_shape),
@@ -432,7 +444,7 @@ class RunService(ProjectPermissionOperations):
         ]
 
     def start(self, request: RunStartServiceRequest) -> RunResponse:
-        accessible_project_ids = self.get_project_permission_query(
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
             user_id=request.user_id,
             permission=ProjectPermission.TEST_EXECUTION_SETUP_WRITE_SCOPED,
         )
@@ -502,7 +514,11 @@ class RunService(ProjectPermissionOperations):
                 for _, version, _, _, _, _, _ in execution_rows
             }
             visible_versions = (
-                self.visible_test_case_versions_query(request.user_id)
+                visible_test_case_versions_query(
+                    self.db,
+                    self.project_permission_queries,
+                    request.user_id,
+                )
                 .filter(TestCaseVersions.id.in_(version_ids))
                 .options(
                     joinedload(TestCaseVersions.environment_shape),
@@ -629,7 +645,7 @@ class RunService(ProjectPermissionOperations):
         return response
 
     def done(self, request: RunDoneServiceRequest) -> RunDoneResponse:
-        accessible_project_ids = self.get_project_permission_query(
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
             user_id=request.user_id,
             permission=ProjectPermission.TEST_EXECUTION_SETUP_WRITE_SCOPED,
         )

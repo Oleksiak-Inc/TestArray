@@ -8,19 +8,21 @@ from app.backend.schemas.projects.projects import (
     ProjectUserFilterParams,
     ProjectResponse,
 )
-from app.backend.services.utils.project_permission_operations import (
-    ProjectPermissionOperations,
-)
+from app.backend.services.utils.project_permissions import ProjectPermissionQueries
 from app.database.model.projects.project_members import ProjectMembers
 from app.database.model.projects.projects import Projects
 from app.database.model.projects.project_roles import ProjectRoles
 from app.database.model.identity.users import Users
 from app.backend.library.permissions_library import ProjectPermission
 from sqlalchemy import and_, or_, true
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import Session, joinedload
 
 
-class ProjectService(ProjectPermissionOperations):
+class ProjectService:
+    def __init__(self, db: Session):
+        self.db = db
+        self.project_permission_queries = ProjectPermissionQueries(db)
+
     def query(
         self,
         queries: list[ProjectFilterParams],
@@ -33,7 +35,7 @@ class ProjectService(ProjectPermissionOperations):
             return []
 
         has_scoped_project_permission = Projects.id.in_(
-            self.get_project_permission_query(
+            self.project_permission_queries.projects_with_permission(
                 user_id=user_id,
                 permission=ProjectPermission.PROJECT_READ_SCOPED,
             )
@@ -79,7 +81,7 @@ class ProjectService(ProjectPermissionOperations):
         if not queries:
             return []
 
-        accessible_project_ids = self.get_project_permission_query(
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
             user_id=requester_id,
             permission=ProjectPermission.PROJECT_MEMBER_READ_SCOPED,
         )
@@ -162,7 +164,7 @@ class ProjectService(ProjectPermissionOperations):
             self.db.flush()
             self.db.commit()
         except Exception:
-            self.rollback()
+            self.db.rollback()
             raise
 
         return ProjectResponse(

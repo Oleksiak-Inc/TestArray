@@ -1,6 +1,6 @@
 from sqlalchemy import and_, or_, true
+from sqlalchemy.orm import Session
 
-from app.backend.services.utils.service import BaseOperations
 from app.database.model.identity.user_groups import UserGroups
 from app.database.model.identity.user_group_permissions import GroupPermissions
 from app.database.model.identity.platform_permissions import PlatformPermissions
@@ -10,7 +10,10 @@ from app.backend.schemas.identity.user_groups import (
     UserGroupResponse,
 )
 
-class UserGroupsService(BaseOperations):
+class UserGroupsService:
+    def __init__(self, db: Session):
+        self.db = db
+
     def query(
         self,
         queries: list[UserGroupFilterParams],
