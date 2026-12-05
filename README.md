@@ -8,18 +8,24 @@ test execution.
 ## Documentation
 
 - [Backend architecture and domain model](docs/architecture.md) describes the
-  application layers, current API scope, data model, and known implementation
-  gaps.
+  application layers, API conventions, data model, and links to the current
+  identity, security, project, catalog, and execution contracts.
 - [Test execution architecture](docs/architecture_test_execution.md) documents
-  the implemented revision history, attachment timeline, completion workflow,
-  permissions, and API contract.
+  implemented runs and executions, revision history, attachment timeline,
+  completion workflow, permissions, and API contract.
 - [Platform administration design](docs/platform_administration_design.md)
-  records the proposed user administration, platform group assignment, and
-  first-human-admin bootstrap workflows.
-- [Execution revision refactor plan](docs/execution_revision_refactor_plan.md)
-  records the design decisions and implementation sequence for the refactor.
-- [API request logging design](docs/request_logging_design.md) outlines
-  request telemetry, session-ID correlation, and durable delivery.
+  describes user administration, platform group assignment, and
+  first-human-admin bootstrap. It also records implementation decisions.
+- [Frontend flow design](docs/frontend/frontend_flow.md) describes current
+  frontend capabilities and UX guidance; consult its implementation-status
+  note to distinguish current behavior from design intent.
+- [Documentation currency review](docs/documentation_currency_review.md)
+  summarizes each Markdown document's currency and usefulness.
+- [Historical refactor and design archive](docs/historical_refactor_designs.md)
+  preserves completed and superseded plans; the execution and catalog
+  architecture documents are the current behavior references.
+- [API request logging design](docs/request_logging_design.md) describes the
+  implemented request telemetry and identifies remaining operational work.
 - When running, FastAPI serves interactive API documentation at
   `/<API_V1_STR>/docs` and OpenAPI JSON at `/<API_V1_STR>/openapi.json`.
   `API_V1_STR` is set in the application environment.
@@ -104,14 +110,21 @@ The seed is additive and idempotent. It does not remove existing records. It
 prints randomly generated passwords only when it creates the demo accounts;
 save those credentials from the first run if you need to sign in later.
 
-## Backend scope
+## Implemented application scope
 
-The API currently includes identity and platform-administration endpoints,
-client and project endpoints, and several test-catalog endpoints. Project
-membership and permission tables and test-execution models exist, but the API
-does not yet expose complete project membership/role management or test
-execution workflows. See the [architecture guide](docs/architecture.md) for
-details and known implementation issues.
+The API and frontend currently support identity and platform administration,
+client/project creation and management, project membership and roles,
+versioned test-catalog management, run setup, and test execution. Execution
+workflows include assignment, start, updates, invalidation/replacement,
+completion, attachment upload/download, and revision history. Platform and
+project-scoped permissions are enforced by the backend.
+
+The frontend includes the main workflows for these areas, but not every
+administrative or analytics capability is implemented. Dashboard chart panels
+are placeholders; request-event retention policy and a request-log
+query/metrics API remain follow-up work. See the linked domain guides for
+workflow details and [request logging design](docs/request_logging_design.md)
+for the logging boundary.
 
 ## Tests
 

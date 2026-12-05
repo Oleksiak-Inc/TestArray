@@ -1,11 +1,18 @@
 # Backend API, schema, and service review inventory
 
-This file tracks review progress. Each file is a row, and each review step is
-a column. Step 1 covers API authorization gates. Step 2 is the Pydantic
-input/output review. Step 3 reviews service
-classes for public helper/intermediate methods. Step 4 reviews schema design
-against the pagination, authenticated-caller, and conceptual-coherence
-principles.
+> Point-in-time audit record. Reviewed as documentation on 2026-12-05, but the
+> per-file findings and counts below have not been comprehensively re-audited
+> against every current source file. Do not treat them as a current audit
+> without rechecking each row. The refactor steps preserve their historical
+> findings and outcomes.
+
+This file records a multi-step review. Each file is a row, and each review
+step is a column. Step 1 covers API authorization gates. Step 2 is the
+Pydantic input/output review. Step 3 reviews service classes for public
+helper/intermediate methods. Step 4 reviews schema design against pagination,
+authenticated-caller, and conceptual-coherence principles. Later sections
+include implementation records and test-plan history; those are not a
+substitute for a fresh audit.
 
 ## Review steps
 

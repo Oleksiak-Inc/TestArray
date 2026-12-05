@@ -168,11 +168,11 @@ permission-protected APIs. The wizard should make the currently selected
 user explicit and avoid accidentally applying changes to the signed-in
 administrator.
 
-The wizard uses one atomic backend operation that replaces the selected user's full
-group set over separate client-side add/remove requests. The server validates
-the user and every group, computes the effective additions and removals, and
-commits the change as one transaction. If the transaction fails, the
-original membership set remains intact.
+The UI submits one atomic replacement request containing the selected user's
+complete desired group set. The server validates the user and every group,
+computes the effective additions and removals, and commits the change as one
+transaction. If the transaction fails, the original membership set remains
+intact.
 
 Existing add, remove, and query group-membership routes remain available to
 other callers. The replacement endpoint accepts `user_id` and the complete

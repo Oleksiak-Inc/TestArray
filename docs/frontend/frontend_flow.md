@@ -1,9 +1,16 @@
 # Frontend flow design
 
 This document describes the frontend's MVP information architecture and
-primary user flows. The home page is intentionally a practical starting
-point for creating or resuming test work; analytics and a full
-catalog-management UI are outside the initial scope.
+primary user flows. It combines implemented behavior with UX guidance and
+design intent; normative phrases such as “should” do not by themselves mean
+that a behavior is implemented.
+
+As of 2026-12-05, the frontend implements authentication, client/project and
+membership screens, platform user/group administration, catalog browsing and
+editing, run setup, and execution work including completion and revision
+history. Dashboard charts remain placeholders. This document's route table
+and explicit implementation notes are the status reference; use the backend
+domain architecture documents for authoritative API and permission behavior.
 
 Backend behavior is defined in
 [Test execution architecture](../architecture_test_execution.md),
@@ -25,7 +32,7 @@ The MVP frontend should let an authenticated user:
 5. Register, log in, and log out without exposing session secrets to
    JavaScript.
 
-The home page should answer: **“What can I do next?”** It should not be an
+The dashboard should answer: **“What can I do next?”** It should not be an
 analytics dashboard.
 
 ## Route and session behavior
@@ -53,14 +60,24 @@ Route rules:
 | `/login` | Show login | Redirect to `/` |
 | `/register` | Show registration | Redirect to `/` |
 | `/registration-success` | Show approval notice | Redirect to `/` |
-| `/` | Redirect to `/login` | Show home |
+| `/` | Redirect to `/login` | Redirect to `/dashboard` |
+| `/dashboard` | Redirect to `/login` | Show dashboard |
+| `/admin` | Redirect to `/login` | Show Admin landing page |
+| `/admin/users` | Redirect to `/login` | Show platform users |
+| `/admin/users/:userId/groups` | Redirect to `/login` | Edit a user's platform groups |
 | `/runs/:runId` | Redirect to `/login` | Show the run's executions |
 | `/projects/clients` | Redirect to `/login` | Show available clients |
+| `/clients/:clientId` | Redirect to `/login` | Show the client's projects |
+| `/clients/:clientId/edit` | Redirect to `/login` | Edit a client |
+| `/clients/new` | Redirect to `/login` | Create a client and its first project |
+| `/projects/new/:clientId` | Redirect to `/login` | Create a project for a client |
 | `/projects/:projectId` | Redirect to `/login` | Show the project's runs |
 | `/projects/:projectId/runs/new` | Redirect to `/login` | Create a run for the project |
+| `/projects/:projectId/runs/:runId/edit` | Redirect to `/login` | Edit an open run |
+| `/projects/:projectId/members` | Redirect to `/login` | Manage project members |
 | `/test-catalog` | Redirect to `/login` | Show visible test suites |
-| `/test-catalog/create` | Redirect to `/login` | Create a suite and its cases |
-| Unknown route | Redirect to `/login` | Redirect to `/` |
+| `/test-catalog/create` | Redirect to `/login` | Create an empty suite |
+| Unknown route | Redirect to `/login` | Redirect to `/dashboard` |
 
 After login succeeds, update the in-memory auth state and navigate to `/`.
 After logout, call `POST /auth/logout`, clear the in-memory auth state, and
@@ -553,6 +570,10 @@ category, status-set, and optional shape IDs.
 
 ## Navigation and visual language
 
+The following are design targets, not a claim that every visual detail has
+been verified in the current UI. Treat the current frontend implementation as
+authoritative for shipped presentation.
+
 The overall visual direction is **raw, technical, geometric, and highly
 legible**. “Beautiful” should come from alignment, proportion, typography,
 contrast, and deliberate spacing—not ornamental components or soft,
@@ -607,11 +628,10 @@ rounded styling.
 - Avoid decorative dashboard widgets, excess whitespace, rounded “modern
   SaaS” cards, and charts without a defined operational purpose.
 
-The first frontend milestone should prioritize reliable auth, this
-dashboard-plus-active-runs home page, and a direct create/resume path. It
-should not attempt to deliver a complete administration console, analytics,
-or standalone catalog editor. Catalog browsing needed to choose versions
-belongs in the create-run flow for now.
+The original first-milestone guidance prioritized reliable auth, a
+dashboard-plus-active-runs home page, and a direct create/resume path. The
+current frontend now also includes platform administration and standalone
+catalog management; the dashboard chart panels remain placeholders.
 
 ## API and implementation principles
 
@@ -627,7 +647,10 @@ belongs in the create-run flow for now.
   states in the UI.
 - Avoid logging passwords, session data, or sensitive test evidence.
 
-## Suggested delivery order
+## Original delivery order
+
+The following sequence is retained as planning history; its major areas are
+implemented in the current frontend:
 
 1. Reliable session initialization, login, registration, logout, and route
    redirects.
@@ -637,22 +660,14 @@ belongs in the create-run flow for now.
 5. Execution work form, attachment upload/download, and invalidation
    replacement flow.
 
-This ordering keeps auth and routing independently verifiable and ensures
-each later screen uses the existing backend contract rather than inventing a
-parallel frontend model.
-
-## Decisions to confirm before detailed UI implementation
+## Remaining product decisions
 
 - What recent period should define `RECENTLY CLOSED` (for example, the last
   seven days).
 - Whether dashboard metrics should remain explicitly page-scoped until the
   backend provides aggregate queries, or whether those aggregate queries
-  should be added before frontend implementation.
-- Whether project selection is a separate first step or part of the create
-  run form.
-- Whether creation should allow selecting historical versions by default or
-  expose that behind an explicit “choose version” action.
+  should be added before displaying dashboard metrics.
 - Whether execution progress should also be surfaced on the home/dashboard;
   the run page already shows completed executions over the run total.
 - Whether an assignee-specific work list is important enough to add a
-  server-side query before implementation.
+  server-side query.

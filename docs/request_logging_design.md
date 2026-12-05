@@ -13,11 +13,11 @@ before releasing the response to the caller. This adds latency and makes
 logging availability part of API availability, in exchange for more reliable
 event delivery.
 
-## Current implementation
+## Implemented architecture
 
 - The backend is a FastAPI application created by `create_app()` in
-  [`app/backend/__init__.py`](../app/backend/__init__.py). Application-wide
-  middleware belongs there.
+  [`app/backend/__init__.py`](../app/backend/__init__.py), where
+  `RequestLoggingMiddleware` is installed for API routes.
 - Routes are included beneath the configured API prefix. The API router is
   assembled in [`app/backend/api/__init__.py`](../app/backend/api/__init__.py).
 - Protected routes normally pass through `has_permission()`, which depends on
@@ -38,7 +38,7 @@ event delivery.
   PostgreSQL database used by the backend; the table is separate, but the
   database server is shared.
 
-## Proposed flow
+## Implemented flow
 
 1. **Request middleware starts timing.** For each HTTP request in the API
    scope, record a monotonic start time and a request ID. Do not retain or
@@ -57,12 +57,12 @@ event delivery.
    The logger commits to `request_events` before acknowledging. The API
    response is held until that durable acknowledgement arrives. Delivery uses
    bounded timeouts and retries; `request_id` makes retries idempotent.
-5. **Metrics/query access is separate follow-up work.** The logger currently
-   has authenticated ingestion and a health endpoint. A read/metrics API for
-   querying stored events is not implemented yet.
 
 This keeps session verification authoritative for identity while keeping
 event creation and storage outside the permission validator.
+
+The logger exposes authenticated ingestion and a health endpoint. It does not
+currently expose a read or metrics API for stored events.
 
 ## Event shape
 
@@ -156,27 +156,11 @@ failures, retries, and timeout rates through operational diagnostics, without
 logging credentials or event payloads. FastAPI background tasks and
 process-local queues are not the durability boundary.
 
-## Implementation outline
+## Remaining work
 
-1. Add request-scoped session identity to `validate_session()` without
-   changing `SessionValidationResponse` or public API response shapes. The
-   direct call from the current-session route must pass its `Request` as
-   well.
-2. Return `Sessions.id` from the internal session lookup (or otherwise make
-   it available to the validator) while preserving the existing
-   authentication behavior.
-3. Add API-scoped middleware in `create_app()` to time requests, capture the
-   final status and route template, and create the event after response
-   completion.
-4. Configure `REQUEST_LOGGER_TOKEN` consistently for the backend and logger,
-   and set `REQUEST_LOGGER_URL` when running outside Compose.
-5. Define retention policy and implement a read/metrics API for authorized
-   querying; neither is included in this ingestion implementation.
-6. Add tests for route-template logging, duration/status capture, identity
-   on valid sessions and `403` responses, anonymous/invalid sessions,
-   successful durable acknowledgement, correct independent measurement of
-   API and logger durations, duplicate delivery, logging-service
-   timeout/unavailability, and response behavior when logging fails.
+- Define and implement a retention policy for request events.
+- If operational use requires it, add an authorized read/metrics API for
+  querying stored events. No such API currently exists.
 
 ## Related documentation
 
