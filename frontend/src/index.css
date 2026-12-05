@@ -1,0 +1,49 @@
+:root {
+  color-scheme: light;
+  --ui-canvas: #f5f6f7;
+  --ui-surface: #ffffff;
+  --ui-surface-muted: #e9ecef;
+  --ui-border: #c8cdd1;
+  --ui-border-strong: #7d878f;
+  --ui-ink: #20262c;
+  --ui-text: #323a40;
+  --ui-muted: #58616a;
+  --ui-accent: #145d91;
+  --ui-focus: #1684d6;
+  --ui-danger: #b42318;
+  --ui-header: #15191d;
+  --ui-navigation: #20262c;
+  --ui-primary-hover: #39434c;
+  --ui-font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
+    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
+    sans-serif;
+}
+
+body {
+  margin: 0;
+  color: var(--ui-ink);
+  background: var(--ui-canvas);
+  font-family: var(--ui-font);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+svg[aria-hidden='true'] {
+  flex: 0 0 auto;
+}
+
+code {
+  font-family: source-code-pro, Menlo, Monaco, Consolas, 'Courier New',
+    monospace;
+}

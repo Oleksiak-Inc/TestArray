@@ -1,0 +1,2654 @@
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { api } from './api/client';
+import { useClickOutside } from './useClickOutside';
+import {
+  VscChevronDown,
+  VscChevronRight,
+  VscClearAll,
+  VscClose,
+  VscDebugStart,
+  VscGear,
+  VscAccount,
+  VscCheck,
+  VscLayoutSidebarRight,
+  VscLayoutSidebarRightOff,
+  VscHistory,
+  VscSave,
+} from 'react-icons/vsc';
+
+const UNASSIGNED = 'unassigned';
+const ENVIRONMENT_FIELDS_STORAGE_KEY =
+  'testarray.runExecutionHiddenEnvironmentFieldsByShape';
+const LEGACY_ENVIRONMENT_FIELDS_STORAGE_KEY =
+  'testarray.runExecutionHiddenEnvironmentFields';
+
+function readHiddenEnvironmentFields() {
+  try {
+    const storedByShape = window.localStorage.getItem(
+      ENVIRONMENT_FIELDS_STORAGE_KEY,
+    );
+    if (storedByShape) {
+      const parsedByShape = JSON.parse(storedByShape);
+      if (parsedByShape && typeof parsedByShape === 'object' && !Array.isArray(parsedByShape)) {
+        return Object.fromEntries(
+          Object.entries(parsedByShape).map(([shapeKey, fields]) => [
+            shapeKey,
+            Array.isArray(fields)
+              ? fields.filter((field) => typeof field === 'string')
+              : [],
+          ]),
+        );
+      }
+    }
+
+    const legacyStored = window.localStorage.getItem(
+      LEGACY_ENVIRONMENT_FIELDS_STORAGE_KEY,
+    );
+    const legacyFields = legacyStored ? JSON.parse(legacyStored) : [];
+    return Array.isArray(legacyFields)
+      ? { '*': legacyFields.filter((field) => typeof field === 'string') }
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function stableValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(stableValue);
+  }
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, stableValue(value[key])]),
+    );
+  }
+  return value;
+}
+
+function environmentShapeKey(version) {
+  return version?.environment_shape_id === null ||
+    version?.environment_shape_id === undefined
+    ? 'none'
+    : String(version.environment_shape_id);
+}
+
+function environmentKey(execution) {
+  return JSON.stringify([
+    environmentShapeKey(execution.test_case_version),
+    stableValue(execution.environment),
+  ]);
+}
+
+function hiddenFieldsForShape(hiddenFieldsByShape, shapeKey) {
+  return hiddenFieldsByShape[shapeKey] || hiddenFieldsByShape['*'] || [];
+}
+
+function environmentLabel(environment, hiddenFields) {
+  if (!environment || Object.keys(environment).length === 0) {
+    return 'NO ENVIRONMENT';
+  }
+  const visibleFields = Object.entries(environment).filter(
+    ([name]) => !hiddenFields.has(name),
+  );
+  if (visibleFields.length === 0) {
+    return 'NO VISIBLE ENVIRONMENT FIELDS';
+  }
+  return visibleFields
+    .map(([name, value]) => `${name}: ${formatEnvironmentValue(value)}`)
+    .join(' · ');
+}
+
+function environmentSearchMatches(environment, expression) {
+  if (!expression) {
+    return true;
+  }
+  const values = environment || {};
+  const searchableEnvironment = Object.keys(values)
+    .sort()
+    .map((key) => values[key])
+    .map((value) =>
+      typeof value === 'string' ? value : JSON.stringify(value),
+    )
+    .join(' ');
+  return expression.test(searchableEnvironment);
+}
+
+function executionSuiteName(execution) {
+  return (
+    execution.test_suite_name ||
+    execution.test_case_version?.test_suite_name ||
+    'UNKNOWN SUITE'
+  );
+}
+
+function executionCategoryName(execution) {
+  return execution.test_case_version?.category_name || 'UNKNOWN CATEGORY';
+}
+
+function executionCaseName(execution) {
+  return (
+    execution.test_case_version?.name ||
+    `TEST CASE VERSION ${execution.test_case_version_id}`
+  );
+}
+
+function executionAssigneeValue(execution) {
+  return execution.assigned_to === null
+    ? UNASSIGNED
+    : String(execution.assigned_to);
+}
+
+function makeFilterOptions(
+  values,
+  selectedValues,
+  labels = new Map(),
+  unavailableLabel,
+) {
+  const optionValues = new Set(values);
+  selectedValues?.forEach((value) => optionValues.add(value));
+  return [...optionValues]
+    .map((value) => ({
+      value,
+      label: labels.get(value) || unavailableLabel || value,
+    }))
+    .sort((left, right) =>
+      left.label.localeCompare(right.label, undefined, {
+        sensitivity: 'base',
+      }),
+    );
+}
+
+function compileRegex(value) {
+  if (!value.trim()) {
+    return { expression: null, error: '' };
+  }
+  try {
+    return { expression: new RegExp(value, 'i'), error: '' };
+  } catch {
+    return { expression: null, error: 'Enter a valid regular expression.' };
+  }
+}
+
+function ExecutionSlicer({
+  label,
+  options,
+  selectedValues,
+  onChange,
+  search,
+  onSearchChange,
+  searchResult,
+  matches = (option, expression) => expression.test(option.label),
+}) {
+  const visibleOptions = searchResult.error
+    ? []
+    : options.filter(
+        (option) =>
+          !searchResult.expression ||
+          matches(option, searchResult.expression),
+      );
+  const allSelected =
+    selectedValues === null ||
+    (options.length > 0 &&
+      options.every((option) => selectedValues.includes(option.value)));
+
+  const toggleOption = (value) => {
+    const selected = new Set(
+      selectedValues === null
+        ? options.map((option) => option.value)
+        : selectedValues,
+    );
+    if (selected.has(value)) {
+      selected.delete(value);
+    } else {
+      selected.add(value);
+    }
+    onChange([...selected]);
+  };
+
+  return (
+    <section className="run-execution-slicer" aria-label={`${label} slicer`}>
+      <label className="run-execution-slicer-search">
+        <span>{label}</span>
+        <input
+          type="search"
+          value={search}
+          aria-invalid={Boolean(searchResult.error)}
+          onChange={(event) => onSearchChange(event.target.value)}
+          placeholder={`Regex search ${label.toLocaleLowerCase()}...`}
+        />
+      </label>
+      {searchResult.error && (
+        <p className="run-execution-slicer-error" role="alert">
+          {searchResult.error}
+        </p>
+      )}
+      <label className="run-execution-slicer-option run-execution-slicer-all">
+        <input
+          type="checkbox"
+          checked={allSelected}
+          onChange={() => onChange(allSelected ? [] : null)}
+        />
+        <span>ALL {label}</span>
+      </label>
+      <div className="run-execution-slicer-options">
+        {visibleOptions.map((option) => (
+          <label
+            className={`run-execution-slicer-option${option.available === false ? ' is-unavailable' : ''}`}
+            key={option.value}
+            title={option.label}
+          >
+            <input
+              type="checkbox"
+              checked={
+                selectedValues === null ||
+                selectedValues.includes(option.value)
+              }
+              onChange={() => toggleOption(option.value)}
+            />
+            <span>{option.label}</span>
+          </label>
+        ))}
+        {visibleOptions.length === 0 && !searchResult.error && (
+          <p className="run-execution-slicer-empty">NO MATCHING ITEMS</p>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function ExecutionRegexFilter({ label, value, onChange, result }) {
+  return (
+    <label className="run-execution-slicer-search">
+      <span>{label}</span>
+      <input
+        type="search"
+        value={value}
+        aria-invalid={Boolean(result.error)}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={`Regex search ${label.toLocaleLowerCase()}...`}
+      />
+      {result.error && (
+        <small className="run-execution-slicer-error" role="alert">
+          {result.error}
+        </small>
+      )}
+    </label>
+  );
+}
+
+function formatEnvironmentValue(value) {
+  if (value === null) {
+    return 'NULL';
+  }
+  return typeof value === 'object' ? JSON.stringify(value) : String(value);
+}
+
+function assigneeLabel(execution) {
+  if (execution.assigned_to === null) {
+    return 'UNASSIGNED';
+  }
+  const name = [
+    execution.assigned_to_first_name,
+    execution.assigned_to_last_name,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return name || execution.assigned_to_email || `USER ${execution.assigned_to}`;
+}
+
+function ExecutionDetailsDialog({
+  run,
+  execution,
+  currentUser,
+  onClose,
+  onExecutionUpdated,
+}) {
+  const [details, setDetails] = useState(execution);
+  const [attachments, setAttachments] = useState([]);
+  const [pendingAttachments, setPendingAttachments] = useState([]);
+  const [projectMembers, setProjectMembers] = useState([]);
+  const [assignedTo, setAssignedTo] = useState(
+    execution.assigned_to === null ? '' : String(execution.assigned_to),
+  );
+  const [statusId, setStatusId] = useState(
+    execution.status_id === null ? '' : String(execution.status_id),
+  );
+  const [actualResult, setActualResult] = useState(execution.actual_result || '');
+  const [environmentDraft, setEnvironmentDraft] = useState(
+    execution.environment || {},
+  );
+  const [dirtyEnvironmentFields, setDirtyEnvironmentFields] = useState(
+    new Set(),
+  );
+  const [loading, setLoading] = useState(true);
+  const [detailsLoaded, setDetailsLoaded] = useState(false);
+  const [detailsRetryKey, setDetailsRetryKey] = useState(0);
+  const [loadingProjectMembers, setLoadingProjectMembers] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [projectMembersError, setProjectMembersError] = useState('');
+  const [statusMessage, setStatusMessage] = useState('');
+  const [executionSaved, setExecutionSaved] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [completeConfirmationOpen, setCompleteConfirmationOpen] =
+    useState(false);
+  const [history, setHistory] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const dialogRef = useRef(null);
+  const completionDialogRef = useRef(null);
+  const completionReturnFocusRef = useRef(null);
+  const historyRequestIdRef = useRef(0);
+  const dialogContentRef = useRef(null);
+  const dialogFooterRef = useRef(null);
+  const attachmentIdRef = useRef(0);
+
+  useEffect(() => {
+    const content = dialogContentRef.current;
+    const footer = dialogFooterRef.current;
+    if (!footer) {
+      return undefined;
+    }
+
+    const updateFooterProgress = () => {
+      if (!content) {
+        footer.style.setProperty('--footer-progress', '1');
+        footer.style.setProperty('--footer-icon-opacity', '0');
+        footer.style.setProperty('--footer-icon-width', '0px');
+        footer.style.setProperty('--footer-label-width', '160px');
+        footer.style.setProperty('--footer-height', '46px');
+        footer.style.setProperty('--footer-gap', '8px');
+        footer.style.setProperty('--footer-padding', '12px');
+        footer.style.setProperty('--footer-button-height', '40px');
+        footer.style.setProperty('--footer-button-gap', '8px');
+        footer.style.setProperty('--footer-button-padding', '16px');
+        footer.style.setProperty('--footer-font-size', '12px');
+        return;
+      }
+
+      const remainingScroll =
+        content.scrollHeight - content.clientHeight - content.scrollTop;
+      const progress =
+        content.scrollHeight <= content.clientHeight
+          ? 1
+          : Math.max(0, Math.min(1, 1 - remainingScroll / 220));
+      footer.style.setProperty('--footer-progress', String(progress));
+      footer.style.setProperty('--footer-icon-opacity', String(1 - progress));
+      footer.style.setProperty(
+        '--footer-icon-width',
+        `${16 * (1 - progress)}px`,
+      );
+      footer.style.setProperty('--footer-label-width', `${160 * progress}px`);
+      footer.style.setProperty(
+        '--footer-height',
+        `${28 + 18 * progress}px`,
+      );
+      footer.style.setProperty('--footer-gap', `${4 + 4 * progress}px`);
+      footer.style.setProperty(
+        '--footer-padding',
+        `${3 + 9 * progress}px`,
+      );
+      footer.style.setProperty(
+        '--footer-button-height',
+        `${28 + 12 * progress}px`,
+      );
+      footer.style.setProperty(
+        '--footer-button-gap',
+        `${3 + 5 * progress}px`,
+      );
+      footer.style.setProperty(
+        '--footer-button-padding',
+        `${6 + 10 * progress}px`,
+      );
+      footer.style.setProperty('--footer-font-size', `${9 + 3 * progress}px`);
+    };
+
+    updateFooterProgress();
+    content?.addEventListener('scroll', updateFooterProgress, {
+      passive: true,
+    });
+    const resizeObserver = new ResizeObserver(updateFooterProgress);
+    if (content) {
+      resizeObserver.observe(content);
+      Array.from(content.children).forEach((child) =>
+        resizeObserver.observe(child),
+      );
+    }
+    return () => {
+      content?.removeEventListener('scroll', updateFooterProgress);
+      resizeObserver.disconnect();
+    };
+  }, [loading, details, attachments.length, pendingAttachments.length, error]);
+
+  useEffect(() => {
+    if (!executionSaved) {
+      return undefined;
+    }
+
+    const timeoutId = window.setTimeout(() => setExecutionSaved(false), 10000);
+    return () => window.clearTimeout(timeoutId);
+  }, [executionSaved]);
+
+  useEffect(() => {
+    dialogRef.current?.focus();
+    let active = true;
+    setLoading(true);
+    setDetailsLoaded(false);
+    setError('');
+    setLoadingProjectMembers(true);
+    setProjectMembersError('');
+    api
+      .post('/executions/get', { execution_id: execution.id })
+      .then((responses) => {
+        if (!active) {
+          return;
+        }
+        if (!Array.isArray(responses) || responses.length === 0) {
+          throw new Error('Execution details are unavailable.');
+        }
+        const loadedDetails = responses[0];
+        setDetailsLoaded(true);
+        setDetails(loadedDetails);
+        setAttachments(loadedDetails.attachments || []);
+        setAssignedTo(
+          loadedDetails.assigned_to === null
+            ? ''
+            : String(loadedDetails.assigned_to),
+        );
+        setStatusId(
+          loadedDetails.status_id === null
+            ? ''
+            : String(loadedDetails.status_id),
+        );
+        setActualResult(loadedDetails.actual_result || '');
+        setEnvironmentDraft(loadedDetails.environment || {});
+      })
+      .catch((requestError) => {
+        if (active) {
+          setDetailsLoaded(false);
+          setError(requestError.message || 'Unable to load execution details.');
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setLoading(false);
+        }
+      });
+    api
+      .post('/project-memberships/query', {
+        queries: [{ project_id: [run.project_id] }],
+        offset: 0,
+        limit: 500,
+      })
+      .then((memberships) => {
+        if (active) {
+          const membersById = new Map();
+          memberships.forEach((membership) => {
+            membersById.set(membership.user_id, {
+              id: membership.user_id,
+              first_name: membership.user_first_name,
+              last_name: membership.user_last_name,
+              email: membership.user_email,
+            });
+          });
+          setProjectMembers([...membersById.values()]);
+        }
+      })
+      .catch((requestError) => {
+        if (active) {
+          setProjectMembersError(
+            requestError.message || 'Unable to load project members.',
+          );
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setLoadingProjectMembers(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [execution.id, run.project_id, detailsRetryKey]);
+
+  useEffect(() => {
+    const backdrop = dialogRef.current?.closest(
+      '.execution-dialog-backdrop',
+    );
+    const backgroundElements = [];
+    let currentElement = backdrop;
+    while (
+      currentElement?.parentElement &&
+      currentElement.parentElement !== document.body
+    ) {
+      const parent = currentElement.parentElement;
+      for (const element of Array.from(parent.children)) {
+        if (
+          element !== currentElement &&
+          !backgroundElements.includes(element)
+        ) {
+          backgroundElements.push(element);
+        }
+      }
+      currentElement = parent;
+    }
+    const previousInertValues = backgroundElements.map(
+      (element) => element.inert,
+    );
+    backgroundElements.forEach((element) => {
+      element.inert = true;
+    });
+
+    return () => {
+      backgroundElements.forEach((element, index) => {
+        element.inert = previousInertValues[index];
+      });
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!completeConfirmationOpen) {
+      return undefined;
+    }
+
+    const dialog = dialogRef.current;
+    const confirmation = completionDialogRef.current?.closest(
+      '.execution-complete-confirmation',
+    );
+    const backgroundElements = Array.from(dialog?.children || []).filter(
+      (element) => element !== confirmation,
+    );
+    const previousInertValues = backgroundElements.map(
+      (element) => element.inert,
+    );
+    completionReturnFocusRef.current = document.activeElement;
+    backgroundElements.forEach((element) => {
+      element.inert = true;
+    });
+    completionDialogRef.current
+      ?.querySelector('button:not(:disabled)')
+      ?.focus();
+
+    return () => {
+      backgroundElements.forEach((element, index) => {
+        element.inert = previousInertValues[index];
+      });
+      if (completionReturnFocusRef.current?.isConnected) {
+        completionReturnFocusRef.current.focus();
+      }
+    };
+  }, [completeConfirmationOpen]);
+
+  useEffect(
+    () => () => {
+      historyRequestIdRef.current += 1;
+    },
+    [],
+  );
+
+  const version = details.test_case_version;
+  const properties = version?.environment_shape?.properties || {};
+  const selectedStatus = (version?.statuses || []).find(
+    (status) => status.id === Number(statusId),
+  );
+  const canEdit =
+    Boolean(run.started_at) &&
+    !run.done_at &&
+    Boolean(details.started_at) &&
+    details.valid &&
+    !details.completed_at;
+  const canAssign =
+    !run.done_at &&
+    !details.started_at &&
+    details.valid &&
+    !details.completed_at;
+  const canComplete =
+    Boolean(run.started_at) &&
+    !run.done_at &&
+    Boolean(details.started_at) &&
+    details.valid &&
+    !details.completed_at;
+  const completionRequirementsMet =
+    statusId !== '' && actualResult.trim().length > 0;
+  const assignmentChanged =
+    assignedTo !==
+    (details.assigned_to === null ? '' : String(details.assigned_to));
+
+  const handleSaveAssignment = async () => {
+    if (!detailsLoaded) {
+      setError('Load execution details successfully before saving.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    setStatusMessage('');
+    try {
+      const responses = await api.post('/executions/assign', {
+        execution_ids: [details.id],
+        assigned_to: assignedTo === '' ? null : Number(assignedTo),
+      });
+      if (!Array.isArray(responses) || responses.length === 0) {
+        throw new Error('The API did not return the updated assignment.');
+      }
+      const assignee = projectMembers.find(
+        (member) => member.id === responses[0].assigned_to,
+      );
+      const updated = {
+        ...details,
+        assigned_to: responses[0].assigned_to,
+        revision_number: responses[0].revision_number,
+        revision_created_by: responses[0].revision_created_by,
+        revision_created_by_email: currentUser?.email || null,
+        revision_created_at: responses[0].revision_created_at,
+        assigned_to_first_name: assignee?.first_name || null,
+        assigned_to_last_name: assignee?.last_name || null,
+        assigned_to_email: assignee?.email || null,
+      };
+      setDetails(updated);
+      setAssignedTo(
+        updated.assigned_to === null ? '' : String(updated.assigned_to),
+      );
+      onExecutionUpdated(updated.id, updated);
+      setStatusMessage('ASSIGNMENT SAVED.');
+    } catch (requestError) {
+      setError(requestError.message || 'Unable to save assignment.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const saveExecution = async () => {
+    if (!detailsLoaded) {
+      throw new Error('Load execution details successfully before saving.');
+    }
+    const environmentPatch = {};
+    dirtyEnvironmentFields.forEach((field) => {
+      const schema = properties[field];
+      let value = environmentDraft[field];
+      const types = Array.isArray(schema.type)
+        ? schema.type
+        : [schema.type];
+      const baseType = types.find((type) => type !== 'null');
+      if (value === '' && types.includes('null')) {
+        value = null;
+      } else if (
+        !Array.isArray(schema.enum) &&
+        (baseType === 'integer' || baseType === 'number')
+      ) {
+        if (value === '') {
+          throw new Error(`${field} must have a value.`);
+        }
+        value = Number(value);
+        if (!Number.isFinite(value) || (baseType === 'integer' && !Number.isInteger(value))) {
+          throw new Error(`${field} must be a valid ${baseType}.`);
+        }
+      } else if (
+        !Array.isArray(schema.enum) &&
+        (baseType === 'object' || baseType === 'array')
+      ) {
+        try {
+          value = JSON.parse(value);
+        } catch {
+          throw new Error(`${field} must contain valid JSON.`);
+        }
+        if (value === null && types.includes('null')) {
+          environmentPatch[field] = value;
+          return;
+        }
+        if (
+          (baseType === 'object' &&
+            (value === null || Array.isArray(value) || typeof value !== 'object')) ||
+          (baseType === 'array' && !Array.isArray(value))
+        ) {
+          throw new Error(`${field} must be a valid ${baseType}.`);
+        }
+      }
+      environmentPatch[field] = value;
+    });
+    const payload = {
+      execution_id: details.id,
+      status_id: statusId === '' ? null : Number(statusId),
+      actual_result: actualResult,
+    };
+    if (Object.keys(environmentPatch).length > 0) {
+      payload.environment = environmentPatch;
+    }
+    const responses = await api.post('/executions/update', payload);
+    if (!Array.isArray(responses) || responses.length === 0) {
+      throw new Error('The API did not return the updated execution.');
+    }
+    const updated = {
+      ...details,
+      ...responses[0],
+      revision_created_by_email: currentUser?.email || null,
+      test_case_version: details.test_case_version,
+    };
+    if (historyOpen) {
+      void loadHistory(details.id);
+    }
+    setDetails(updated);
+    setEnvironmentDraft(updated.environment || {});
+    setDirtyEnvironmentFields(new Set());
+    onExecutionUpdated(updated.id, updated);
+    for (const pendingAttachment of pendingAttachments) {
+      const formData = new FormData();
+      formData.append('file', pendingAttachment.file);
+      const uploaded = await api.post(
+        `/executions/${details.id}/attachments`,
+        formData,
+      );
+      if (!Array.isArray(uploaded) || uploaded.length === 0) {
+        throw new Error(
+          `The API did not return the uploaded attachment "${pendingAttachment.file.name}".`,
+        );
+      }
+      setAttachments((current) => [...current, ...uploaded]);
+      setPendingAttachments((current) =>
+        current.filter((attachment) => attachment.id !== pendingAttachment.id),
+      );
+    }
+    return updated;
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    setError('');
+    setStatusMessage('');
+    setExecutionSaved(false);
+    try {
+      await saveExecution();
+      setExecutionSaved(true);
+    } catch (requestError) {
+      setError(requestError.message || 'Unable to save execution.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleComplete = async () => {
+    setCompleteConfirmationOpen(false);
+    setSaving(true);
+    setError('');
+    setStatusMessage('');
+    try {
+      if (!detailsLoaded) {
+        throw new Error('Load execution details successfully before completing.');
+      }
+      if (!completionRequirementsMet) {
+        throw new Error(
+          'Set a status and enter an actual result before completing this execution.',
+        );
+      }
+      const saved = await saveExecution();
+      const responses = await api.post(
+        `/executions/${details.id}/complete`,
+        {},
+      );
+      if (!Array.isArray(responses) || responses.length === 0) {
+        throw new Error('The API did not return the completed execution.');
+      }
+      const completed = {
+        ...saved,
+        ...responses[0],
+        revision_created_by: responses[0].completed_by,
+        revision_created_by_email: currentUser?.email || null,
+        revision_created_at: responses[0].revision_created_at,
+      };
+      setDetails(completed);
+      onExecutionUpdated(completed.id, completed);
+      setStatusMessage('EXECUTION COMPLETED.');
+      if (historyOpen) {
+        await loadHistory();
+      }
+    } catch (requestError) {
+      setError(requestError.message || 'Unable to complete execution.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const loadHistory = async (executionId = details.id) => {
+    const requestId = historyRequestIdRef.current + 1;
+    historyRequestIdRef.current = requestId;
+    setHistoryLoading(true);
+    setHistoryError('');
+    try {
+      const allRevisions = [];
+      let offset = 0;
+      while (true) {
+        if (historyRequestIdRef.current !== requestId) {
+          return;
+        }
+        const revisions = await api.post(
+          '/executions/history/query',
+          { execution_ids: [executionId], offset, limit: 500 },
+        );
+        if (!Array.isArray(revisions)) {
+          throw new Error('The API returned an invalid execution history.');
+        }
+        allRevisions.push(...revisions);
+        if (revisions.length < 500) {
+          break;
+        }
+        offset += revisions.length;
+      }
+      allRevisions.sort(
+        (left, right) => right.revision_number - left.revision_number,
+      );
+      if (historyRequestIdRef.current === requestId) {
+        setHistory(allRevisions);
+      }
+    } catch (requestError) {
+      if (historyRequestIdRef.current === requestId) {
+        setHistoryError(
+          requestError.message || 'Unable to load execution history.',
+        );
+      }
+    } finally {
+      if (historyRequestIdRef.current === requestId) {
+        setHistoryLoading(false);
+      }
+    }
+  };
+
+  const handleToggleHistory = async () => {
+    const opening = !historyOpen;
+    setHistoryOpen(opening);
+    if (opening) {
+      await loadHistory();
+    } else {
+      historyRequestIdRef.current += 1;
+      setHistoryLoading(false);
+    }
+  };
+
+  return (
+    <div
+      className="execution-dialog-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !saving) {
+          onClose();
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Tab') {
+          const activeDialog = completeConfirmationOpen
+            ? completionDialogRef.current
+            : dialogRef.current;
+          const focusableElements = Array.from(
+            activeDialog?.querySelectorAll(
+              'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+            ) || [],
+          ).filter(
+            (element) =>
+              !element.hasAttribute('hidden') &&
+              element.getAttribute('aria-hidden') !== 'true',
+          );
+          if (focusableElements.length === 0) {
+            event.preventDefault();
+            activeDialog?.focus();
+          } else {
+            const first = focusableElements[0];
+            const last = focusableElements[focusableElements.length - 1];
+            if (
+              event.shiftKey &&
+              (document.activeElement === first ||
+                !activeDialog?.contains(document.activeElement))
+            ) {
+              event.preventDefault();
+              last.focus();
+            } else if (
+              !event.shiftKey &&
+              (document.activeElement === last ||
+                !activeDialog?.contains(document.activeElement))
+            ) {
+              event.preventDefault();
+              first.focus();
+            }
+          }
+        }
+        if (event.key === 'Escape' && !saving) {
+          event.preventDefault();
+          if (completeConfirmationOpen) {
+            setCompleteConfirmationOpen(false);
+          } else {
+            onClose();
+          }
+        }
+      }}
+    >
+      <section
+        className="execution-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="execution-dialog-title"
+        ref={dialogRef}
+        tabIndex={-1}
+      >
+        <div className="execution-dialog-top">
+          <header className="execution-dialog-header">
+            <div>
+              <p className="eyebrow">EXECUTION #{details.id}</p>
+              <div className="execution-dialog-title-row">
+                <h2 id="execution-dialog-title">
+                  {version?.name || `TEST CASE VERSION ${details.test_case_version_id}`}
+                </h2>
+                <button
+                  className="execution-history-trigger"
+                  type="button"
+                  aria-label={
+                    historyOpen ? 'Hide execution history' : 'View execution history'
+                  }
+                  aria-expanded={historyOpen}
+                  aria-controls="execution-history-popover"
+                  title={
+                    historyOpen ? 'Hide execution history' : 'View execution history'
+                  }
+                  onClick={handleToggleHistory}
+                  disabled={saving}
+                >
+                  <VscHistory aria-hidden="true" />
+                </button>
+                {historyOpen && (
+                  <section
+                    className="execution-history execution-history-popover"
+                    id="execution-history-popover"
+                    aria-label="Execution revision history"
+                  >
+                    <h3>REVISION HISTORY</h3>
+                    {historyLoading && <p>Loading revision history...</p>}
+                    {historyError && (
+                      <p className="error-message" role="alert">
+                        {historyError}
+                      </p>
+                    )}
+                    {!historyLoading && !historyError && history.length === 0 && (
+                      <p>No revision history is available.</p>
+                    )}
+                    {history.map((revision) => (
+                      <article
+                        className="execution-history-revision"
+                        key={`${revision.execution_id}-${revision.revision_number}`}
+                      >
+                        <h4>
+                          REVISION {revision.revision_number} · {revision.action.toUpperCase()}
+                        </h4>
+                        <p>
+                          {revision.created_by_first_name} {revision.created_by_last_name}
+                          {' · '}
+                          {new Date(revision.created_at).toLocaleString()}
+                        </p>
+                        <dl>
+                          <div><dt>STATUS</dt><dd>{revision.status_id ?? 'NOT SET'}</dd></div>
+                          <div><dt>ASSIGNEE</dt><dd>{revision.assigned_to ?? 'UNASSIGNED'}</dd></div>
+                          <div><dt>STARTED</dt><dd>{revision.started_at ? new Date(revision.started_at).toLocaleString() : 'NO'}</dd></div>
+                          <div><dt>COMPLETED</dt><dd>{revision.completed_at ? new Date(revision.completed_at).toLocaleString() : 'NO'}</dd></div>
+                          <div className="execution-history-attachments">
+                            <dt>ATTACHMENTS</dt>
+                            <dd>
+                              {revision.attachments.length === 0 ? 'NONE' : (
+                                <ul>
+                                  {revision.attachments.map((attachment) => (
+                                    <li key={attachment.id}>
+                                      #{attachment.id} {attachment.name}
+                                      {' · '}
+                                      {attachment.uploaded_at
+                                        ? new Date(attachment.uploaded_at).toLocaleString()
+                                        : 'UPLOAD TIME UNKNOWN'}
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                            </dd>
+                          </div>
+                          <div className="execution-history-result">
+                            <dt>ACTUAL RESULT</dt>
+                            <dd>{revision.actual_result || 'NOT SET'}</dd>
+                          </div>
+                          <div className="execution-history-environment">
+                            <dt>ENVIRONMENT</dt>
+                            <dd><pre>{JSON.stringify(revision.environment, null, 2)}</pre></dd>
+                          </div>
+                        </dl>
+                      </article>
+                    ))}
+                  </section>
+                )}
+              </div>
+              <p>
+                {details.test_suite_name ||
+                  version?.test_suite_name ||
+                  execution.test_suite_name ||
+                  'UNKNOWN TEST SUITE'}
+                {' · '}
+                {version?.category_name || 'UNKNOWN CATEGORY'}
+              </p>
+            </div>
+            <button type="button" aria-label="Close execution details" disabled={saving} onClick={onClose}>
+              <VscClose aria-hidden="true" />
+            </button>
+          </header>
+          {executionSaved && (
+            <p className="execution-dialog-save-success" role="status">
+              EXECUTION SAVED.
+            </p>
+          )}
+        </div>
+        {loading ? (
+          <p className="table-message">LOADING EXECUTION DETAILS...</p>
+        ) : (
+          <div className="execution-dialog-content" ref={dialogContentRef}>
+            {error && (
+              <div>
+                <p className="error-message" role="alert">{error}</p>
+                {!detailsLoaded && (
+                  <button
+                    className="technical-button technical-button-secondary"
+                    type="button"
+                    disabled={loading || saving}
+                    onClick={() => setDetailsRetryKey((current) => current + 1)}
+                  >
+                    RETRY
+                  </button>
+                )}
+              </div>
+            )}
+            <section className="execution-dialog-panel execution-dialog-case-data">
+              <h3>TEST CASE INSTRUCTIONS</h3>
+              {version?.description && (
+                <div className="execution-dialog-instruction">
+                  <h4>DESCRIPTION</h4>
+                  <p>{version.description}</p>
+                </div>
+              )}
+              {version?.steps && (
+                <div className="execution-dialog-instruction">
+                  <h4>STEPS</h4>
+                  <pre>{version.steps}</pre>
+                </div>
+              )}
+              {version?.expected_result && (
+                <div className="execution-dialog-instruction">
+                  <h4>EXPECTED RESULT</h4>
+                  <p>{version.expected_result}</p>
+                </div>
+              )}
+              {!version?.description && !version?.steps && !version?.expected_result && (
+                <p>No test case instructions provided.</p>
+              )}
+            </section>
+            <section className="execution-dialog-panel execution-dialog-work">
+              <h3>EXECUTION DATA</h3>
+              <label className="execution-dialog-field">
+                <span>ACTUAL RESULT</span>
+                <textarea
+                  disabled={!detailsLoaded || !canEdit || saving}
+                  value={actualResult}
+                  onChange={(event) => setActualResult(event.target.value)}
+                />
+              </label>
+              <label className="execution-dialog-field">
+                <span>STATUS</span>
+                <select
+                  disabled={!detailsLoaded || !canEdit || saving}
+                  value={statusId}
+                  style={{
+                    backgroundColor:
+                      selectedStatus?.background_color || '#FFFFFF',
+                    color: selectedStatus?.detail_color || '#000000',
+                    borderColor: selectedStatus?.detail_color || '#000000',
+                  }}
+                  onChange={(event) => setStatusId(event.target.value)}
+                >
+                  <option value="">NOT SET</option>
+                  {(version?.statuses || []).map((status) => (
+                    <option
+                      key={status.id}
+                      value={status.id}
+                      style={{
+                        backgroundColor:
+                          status.background_color || '#FFFFFF',
+                        color: status.detail_color || '#000000',
+                      }}
+                    >
+                      {status.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {canAssign && (
+                <label className="execution-dialog-field">
+                  <span>ASSIGNEE</span>
+                  <select
+                    disabled={!detailsLoaded || saving || loadingProjectMembers}
+                    value={assignedTo}
+                    onChange={(event) => setAssignedTo(event.target.value)}
+                  >
+                    <option value="">UNASSIGNED</option>
+                    {projectMembers.map((member) => (
+                      <option key={member.id} value={member.id}>
+                        {[member.first_name, member.last_name]
+                          .filter(Boolean)
+                          .join(' ') || member.email}
+                        {member.email ? ` · ${member.email}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {projectMembersError && canAssign && (
+                <p className="error-message" role="alert">
+                  Unable to load project members for assignment: {projectMembersError}
+                </p>
+              )}
+            </section>
+            {(Object.keys(properties).length > 0 ||
+              Object.keys(details.environment || {}).length > 0) && (
+              <section className="execution-dialog-panel execution-dialog-shapes">
+                <h3>SHAPES &amp; ENVIRONMENT</h3>
+              {Object.keys(properties).length > 0 && (
+                <details className="execution-dialog-environment">
+                  <summary>SHAPE FIELDS</summary>
+                  <div className="execution-dialog-environment-fields">
+              {Object.entries(properties).map(([field, schema]) => {
+                const types = Array.isArray(schema.type)
+                  ? schema.type
+                  : [schema.type];
+                const baseType = types.find((type) => type !== 'null') || 'string';
+                const mutable = schema['x-mutability'] === 'mutable';
+                const value = environmentDraft[field];
+                const updateField = (nextValue) => {
+                  if (!mutable) {
+                    return;
+                  }
+                  setEnvironmentDraft((current) => ({
+                    ...current,
+                    [field]: nextValue,
+                  }));
+                  setDirtyEnvironmentFields((current) =>
+                    new Set([...current, field]),
+                  );
+                };
+                return (
+                  <label className="execution-dialog-field" key={field}>
+                    <span>
+                      {field}
+                      {types.includes('null') ? ' · OPTIONAL' : ''}
+                      {!mutable ? ' · IMMUTABLE' : ''}
+                    </span>
+                    {Array.isArray(schema.enum) ? (
+                      <select
+                        disabled={!detailsLoaded || !canEdit || !mutable || saving}
+                        value={
+                          value === null && types.includes('null')
+                            ? 'null'
+                            : schema.enum.findIndex(
+                                (option) =>
+                                  JSON.stringify(option) ===
+                                  JSON.stringify(value),
+                              )
+                        }
+                        onChange={(event) =>
+                          updateField(
+                            event.target.value === 'null'
+                              ? null
+                              : schema.enum[Number(event.target.value)],
+                          )
+                        }
+                      >
+                        {types.includes('null') && (
+                          <option value="null">NULL</option>
+                        )}
+                        {schema.enum.map((option, index) => (
+                          <option
+                            key={`${index}-${JSON.stringify(option)}`}
+                            value={index}
+                          >
+                            {String(option)}
+                          </option>
+                        ))}
+                      </select>
+                    ) : baseType === 'boolean' ? (
+                      <select
+                        disabled={!detailsLoaded || !canEdit || !mutable || saving}
+                        value={value === null || value === undefined ? '' : String(value)}
+                        onChange={(event) =>
+                          updateField(
+                            event.target.value === ''
+                              ? null
+                              : event.target.value === 'true',
+                          )
+                        }
+                      >
+                        {types.includes('null') && <option value="">NULL</option>}
+                        <option value="true">TRUE</option>
+                        <option value="false">FALSE</option>
+                      </select>
+                    ) : baseType === 'object' || baseType === 'array' ? (
+                      <textarea
+                        disabled={!detailsLoaded || !canEdit || !mutable || saving}
+                        value={
+                          typeof value === 'string'
+                            ? value
+                            : JSON.stringify(
+                                value === null
+                                  ? null
+                                  : value ??
+                                      (baseType === 'array' ? [] : {}),
+                                null,
+                                2,
+                              )
+                        }
+                        onChange={(event) => updateField(event.target.value)}
+                      />
+                    ) : (
+                      <input
+                        type={baseType === 'integer' || baseType === 'number' ? 'number' : 'text'}
+                        step={baseType === 'integer' ? '1' : 'any'}
+                        disabled={!detailsLoaded || !canEdit || !mutable || saving}
+                        value={value ?? ''}
+                        onChange={(event) => updateField(event.target.value)}
+                      />
+                    )}
+                  </label>
+                );
+              })}
+                  </div>
+                </details>
+              )}
+              {Object.keys(properties).length === 0 &&
+                Object.keys(details.environment || {}).length > 0 && (
+                  <details className="execution-dialog-environment">
+                    <summary>SHAPE VALUES</summary>
+                    <pre>{JSON.stringify(details.environment, null, 2)}</pre>
+                  </details>
+                )}
+              </section>
+            )}
+            <section className="execution-dialog-panel execution-dialog-attachments">
+              <h3>ATTACHMENTS</h3>
+              {attachments.length > 0 && (
+                <ul className="execution-dialog-attachment-list">
+                  {attachments.map((attachment) => (
+                    <li key={attachment.id}>
+                      <span className="execution-dialog-attachment-mark" aria-hidden="true">
+                        FILE
+                      </span>
+                      <span className="execution-dialog-attachment-name">
+                        {attachment.name}
+                      </span>
+                      <span className="execution-dialog-attachment-state">
+                        SAVED
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {pendingAttachments.length > 0 && (
+                <ul className="execution-dialog-pending-attachments">
+                  {pendingAttachments.map((attachment) => (
+                    <li key={attachment.id}>
+                      <span className="execution-dialog-attachment-mark" aria-hidden="true">
+                        FILE
+                      </span>
+                      <span className="execution-dialog-attachment-name">
+                        {attachment.file.name}
+                      </span>
+                      <span className="execution-dialog-attachment-state">
+                        PENDING
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!detailsLoaded || saving}
+                        aria-label={`Remove ${attachment.file.name}`}
+                        onClick={() =>
+                          setPendingAttachments((current) =>
+                            current.filter((item) => item.id !== attachment.id),
+                          )
+                        }
+                      >
+                        REMOVE
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {canEdit && (
+                <label className="execution-dialog-attachment-upload">
+                  <span className="execution-dialog-attachment-upload-title">
+                    ADD FILES TO THIS EXECUTION
+                  </span>
+                  <span className="execution-dialog-attachment-upload-hint">
+                    Select one or more files. They will be uploaded when you save.
+                  </span>
+                  <input
+                    type="file"
+                    multiple
+                    disabled={!detailsLoaded || saving}
+                    onChange={(event) => {
+                      const selectedFiles = Array.from(event.target.files || []);
+                      if (selectedFiles.length > 0) {
+                        setPendingAttachments((current) => [
+                          ...current,
+                          ...selectedFiles.map((file) => ({
+                            id: attachmentIdRef.current++,
+                            file,
+                          })),
+                        ]);
+                      }
+                      event.target.value = '';
+                    }}
+                  />
+                </label>
+              )}
+              {attachments.length === 0 && pendingAttachments.length === 0 && (
+                <p className="execution-dialog-attachments-empty">
+                  No files attached to this execution.
+                </p>
+              )}
+            </section>
+            <dl className="execution-dialog-metadata">
+              <div><dt>VERSION</dt><dd>#{details.test_case_version_id}</dd></div>
+              <div><dt>ASSIGNED TO</dt><dd>{details.assigned_to_email || (details.assigned_to ? `USER ${details.assigned_to}` : 'UNASSIGNED')}</dd></div>
+              <div><dt>CREATED BY</dt><dd>{details.created_by_email || `USER ${details.created_by}`}</dd></div>
+              <div><dt>STARTED BY</dt><dd>{details.started_by_email || (details.started_by ? `USER ${details.started_by}` : 'NOT STARTED')}</dd></div>
+              <div><dt>LAST REVISION BY</dt><dd>{details.revision_created_by_email || (details.revision_created_by ? `USER ${details.revision_created_by}` : 'NO REVISION')}</dd></div>
+              <div><dt>STATUS SET</dt><dd>{version?.status_set_id ? `#${version.status_set_id}` : 'NOT AVAILABLE'}</dd></div>
+              <div><dt>STARTED AT</dt><dd>{details.started_at ? new Date(details.started_at).toLocaleString() : 'NOT STARTED'}</dd></div>
+              <div><dt>LAST REVISION AT</dt><dd>{details.revision_created_at ? new Date(details.revision_created_at).toLocaleString() : 'NOT AVAILABLE'}</dd></div>
+              <div><dt>COMPLETED AT</dt><dd>{details.completed_at ? new Date(details.completed_at).toLocaleString() : 'INCOMPLETE'}</dd></div>
+              <div><dt>VALIDITY</dt><dd>{details.valid ? 'VALID' : 'INVALIDATED'}</dd></div>
+            </dl>
+            <section>
+              <h3>RELATED EXECUTIONS</h3>
+              {(details.references || []).length === 0 ? (
+                <p>No related executions.</p>
+              ) : (
+                details.references.map((group) => (
+                  <p key={group.reference_type}>
+                    {group.reference_type}: {group.references.map((reference) => `#${reference.execution_id} ↔ #${reference.related_execution_id}`).join(', ')}
+                  </p>
+                ))
+              )}
+            </section>
+            {!canEdit && details.started_at && !details.valid && (
+              <p>This execution is invalidated and read-only.</p>
+            )}
+            {statusMessage && <p role="status">{statusMessage}</p>}
+          </div>
+        )}
+        <footer className="execution-dialog-actions" ref={dialogFooterRef}>
+          <button
+            className="technical-button technical-button-secondary execution-dialog-action"
+            type="button"
+            aria-label="Close execution"
+            title="Close execution"
+            disabled={saving}
+            onClick={onClose}
+          >
+            <VscClose className="execution-dialog-action-icon" aria-hidden="true" />
+            <span className="execution-dialog-action-label">CLOSE</span>
+          </button>
+          {canEdit && (
+            <button
+              className="technical-button execution-dialog-action"
+              type="button"
+              disabled={saving || !detailsLoaded}
+              onClick={handleSave}
+            >
+              <VscSave className="execution-dialog-action-icon" aria-hidden="true" />
+              <span className="execution-dialog-action-label">
+                {saving ? 'SAVING...' : 'SAVE EXECUTION'}
+              </span>
+            </button>
+          )}
+          {canComplete && (
+            <button
+              className="technical-button execution-dialog-action execution-dialog-complete-action"
+              type="button"
+              disabled={saving || !detailsLoaded || !completionRequirementsMet}
+              onClick={() => setCompleteConfirmationOpen(true)}
+              title={
+                !completionRequirementsMet
+                  ? 'Set a status and enter an actual result before completing.'
+                  : 'Complete this execution'
+              }
+            >
+              <VscCheck className="execution-dialog-action-icon" aria-hidden="true" />
+              <span className="execution-dialog-action-label">
+                {saving ? 'SAVING...' : 'COMPLETE'}
+              </span>
+            </button>
+          )}
+          {canAssign && assignmentChanged && (
+            <button
+              className="technical-button execution-dialog-action"
+              type="button"
+              disabled={!detailsLoaded || saving || loadingProjectMembers || Boolean(projectMembersError)}
+              onClick={handleSaveAssignment}
+            >
+              <VscAccount className="execution-dialog-action-icon" aria-hidden="true" />
+              <span className="execution-dialog-action-label">
+                {saving ? 'SAVING...' : 'SAVE ASSIGNMENT'}
+              </span>
+            </button>
+          )}
+        </footer>
+        {completeConfirmationOpen && (
+          <div className="execution-complete-confirmation">
+            <section
+              className="execution-complete-confirmation-panel"
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="execution-complete-confirmation-title"
+              aria-describedby="execution-complete-confirmation-description"
+              ref={completionDialogRef}
+              tabIndex={-1}
+            >
+              <h3 id="execution-complete-confirmation-title">
+                Complete this execution?
+              </h3>
+              <p id="execution-complete-confirmation-description">
+                Completing it closes the execution permanently. You will no
+                longer be able to change its results or add attachments.
+              </p>
+              <div className="execution-complete-confirmation-actions">
+                <button
+                  className="technical-button technical-button-secondary"
+                  type="button"
+                  autoFocus
+                  disabled={saving}
+                  onClick={() => setCompleteConfirmationOpen(false)}
+                >
+                  GO BACK
+                </button>
+                <button
+                  className="technical-button execution-dialog-complete-action"
+                  type="button"
+                  disabled={saving || !completionRequirementsMet}
+                  onClick={handleComplete}
+                >
+                  COMPLETE EXECUTION
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function RunExecutionsPage({ currentUser }) {
+  const { runId: runIdParam } = useParams();
+  const runId = Number(runIdParam);
+  const navigate = useNavigate();
+  const [run, setRun] = useState(null);
+  const [project, setProject] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [retryKey, setRetryKey] = useState(0);
+  const [environmentSearch, setEnvironmentSearch] = useState('');
+  const [testCaseSearch, setTestCaseSearch] = useState('');
+  const [suiteSearch, setSuiteSearch] = useState('');
+  const [categorySearch, setCategorySearch] = useState('');
+  const [assigneeSearch, setAssigneeSearch] = useState('');
+  const [selectedEnvironments, setSelectedEnvironments] = useState(null);
+  const [selectedSuites, setSelectedSuites] = useState(null);
+  const [selectedCategories, setSelectedCategories] = useState(null);
+  const [selectedAssignees, setSelectedAssignees] = useState(null);
+  const [selectedExecutionIds, setSelectedExecutionIds] = useState(new Set());
+  const [expandedEnvironments, setExpandedEnvironments] = useState(new Set());
+  const [selectedExecutionId, setSelectedExecutionId] = useState(null);
+  const [executionActionBusy, setExecutionActionBusy] = useState(false);
+  const [executionActionError, setExecutionActionError] = useState('');
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [hiddenEnvironmentFields, setHiddenEnvironmentFields] = useState(
+    readHiddenEnvironmentFields,
+  );
+  const [preferencesOpen, setPreferencesOpen] = useState(false);
+  const [environmentPreferencesOpen, setEnvironmentPreferencesOpen] =
+    useState(false);
+  const [preferencesError, setPreferencesError] = useState('');
+  const preferencesRef = useRef(null);
+  const closePreferences = useCallback(() => setPreferencesOpen(false), []);
+  useClickOutside(preferencesRef, preferencesOpen, closePreferences);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        ENVIRONMENT_FIELDS_STORAGE_KEY,
+        JSON.stringify(hiddenEnvironmentFields),
+      );
+      window.localStorage.removeItem(LEGACY_ENVIRONMENT_FIELDS_STORAGE_KEY);
+      setPreferencesError('');
+    } catch {
+      setPreferencesError('Unable to save environment field preferences locally.');
+    }
+  }, [hiddenEnvironmentFields]);
+
+  useEffect(() => {
+    let active = true;
+    if (!Number.isInteger(runId) || runId <= 0) {
+      setError('The selected run is invalid.');
+      setLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    setLoading(true);
+    setError('');
+    api
+      .post('/runs/query', {
+        queries: [{ run_id: [runId] }],
+        offset: 0,
+        limit: 1,
+      })
+      .then(async (runs) => {
+        if (!active) {
+          return;
+        }
+        if (runs.length === 0) {
+          setError('The selected run is unavailable.');
+          return;
+        }
+        const selectedRun = runs[0];
+        const projects = await api.post(
+          '/projects/query',
+          {
+            queries: [{ id: selectedRun.project_id }],
+            offset: 0,
+            limit: 1,
+          },
+        );
+        if (!active) {
+          return;
+        }
+        setRun(selectedRun);
+        setProject(projects[0] || null);
+        setExpandedEnvironments(
+          new Set(
+            selectedRun.executions.map((execution) =>
+              environmentKey(execution),
+            ),
+          ),
+        );
+      })
+      .catch((requestError) => {
+        if (active) {
+          setError(requestError.message || 'Unable to load run executions.');
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [runId, retryKey]);
+
+  const executions = useMemo(() => run?.executions || [], [run]);
+  const environmentRegex = useMemo(
+    () => compileRegex(environmentSearch),
+    [environmentSearch],
+  );
+  const testCaseRegex = useMemo(
+    () => compileRegex(testCaseSearch),
+    [testCaseSearch],
+  );
+  const suiteRegex = useMemo(() => compileRegex(suiteSearch), [suiteSearch]);
+  const categoryRegex = useMemo(
+    () => compileRegex(categorySearch),
+    [categorySearch],
+  );
+  const assigneeRegex = useMemo(
+    () => compileRegex(assigneeSearch),
+    [assigneeSearch],
+  );
+  const environmentShapeOptions = useMemo(() => {
+    const shapes = new Map();
+    executions.forEach((execution) => {
+      const version = execution.test_case_version;
+      const key = environmentShapeKey(version);
+      if (!shapes.has(key)) {
+        shapes.set(key, {
+          key,
+          label:
+            key === 'none' ? 'NO ENVIRONMENT SHAPE' : `SHAPE #${key}`,
+          fields: new Set(),
+        });
+      }
+      const shape = shapes.get(key);
+      const properties = version?.environment_shape?.properties;
+      if (properties && typeof properties === 'object') {
+        Object.keys(properties).forEach((field) => shape.fields.add(field));
+      }
+      if (
+        execution.environment &&
+        typeof execution.environment === 'object' &&
+        !Array.isArray(execution.environment)
+      ) {
+        Object.keys(execution.environment).forEach((field) =>
+          shape.fields.add(field),
+        );
+      }
+    });
+    return [...shapes.values()]
+      .map((shape) => ({
+        ...shape,
+        fields: [...shape.fields].sort((left, right) =>
+          left.localeCompare(right, undefined, { sensitivity: 'base' }),
+        ),
+      }))
+      .sort((left, right) =>
+        left.label.localeCompare(right.label, undefined, {
+          sensitivity: 'base',
+        }),
+      );
+  }, [executions]);
+  const environmentGroups = useMemo(() => {
+    const groups = new Map();
+    executions.forEach((execution) => {
+      const key = environmentKey(execution);
+      const shapeKey = environmentShapeKey(execution.test_case_version);
+      const shapeLabel =
+        shapeKey === 'none' ? 'NO ENVIRONMENT SHAPE' : `SHAPE #${shapeKey}`;
+      const hiddenFieldSet = new Set(
+        hiddenFieldsForShape(hiddenEnvironmentFields, shapeKey),
+      );
+      if (!groups.has(key)) {
+        const fields =
+          execution.environment &&
+          typeof execution.environment === 'object' &&
+          !Array.isArray(execution.environment)
+            ? Object.entries(execution.environment).filter(
+                ([name]) => !hiddenFieldSet.has(name),
+              )
+            : [];
+        groups.set(key, {
+          key,
+          environment: execution.environment,
+          shapeLabel,
+          label: environmentLabel(
+            execution.environment,
+            hiddenFieldSet,
+          ),
+          shapeKey,
+          fields,
+          executions: [],
+        });
+      }
+      groups.get(key).executions.push(execution);
+    });
+    return [...groups.values()].sort((left, right) => {
+      const shapeOrder = left.shapeLabel.localeCompare(
+        right.shapeLabel,
+        undefined,
+        { sensitivity: 'base' },
+      );
+      return shapeOrder || left.label.localeCompare(right.label, undefined, {
+        sensitivity: 'base',
+      });
+    });
+  }, [executions, hiddenEnvironmentFields]);
+
+  const searchMatchedExecutions = useMemo(() => {
+    if (environmentRegex.error || testCaseRegex.error) {
+      return [];
+    }
+    return executions.filter(
+      (execution) =>
+        environmentSearchMatches(
+          execution.environment,
+          environmentRegex.expression,
+        ) &&
+        (!testCaseRegex.expression ||
+          testCaseRegex.expression.test(executionCaseName(execution))),
+    );
+  }, [
+    executions,
+    environmentRegex.error,
+    environmentRegex.expression,
+    testCaseRegex.error,
+    testCaseRegex.expression,
+  ]);
+  const suiteOptions = useMemo(
+    () => {
+      const availableSuites = new Set(
+        searchMatchedExecutions
+          .filter(
+            (execution) =>
+              (selectedEnvironments === null ||
+                selectedEnvironments.includes(environmentKey(execution))) &&
+              (selectedCategories === null ||
+                selectedCategories.includes(executionCategoryName(execution))) &&
+              (selectedAssignees === null ||
+                selectedAssignees.includes(executionAssigneeValue(execution))),
+          )
+          .map(executionSuiteName),
+      );
+      return makeFilterOptions(
+        searchMatchedExecutions.map(executionSuiteName),
+        selectedSuites,
+      ).map((option) => ({
+        ...option,
+        available: availableSuites.has(option.value),
+      }));
+    },
+    [
+      searchMatchedExecutions,
+      selectedEnvironments,
+      selectedAssignees,
+      selectedCategories,
+      selectedSuites,
+    ],
+  );
+  const categoryOptions = useMemo(
+    () => {
+      const availableCategories = new Set(
+        searchMatchedExecutions
+          .filter(
+            (execution) =>
+              (selectedEnvironments === null ||
+                selectedEnvironments.includes(environmentKey(execution))) &&
+              (selectedSuites === null ||
+                selectedSuites.includes(executionSuiteName(execution))) &&
+              (selectedAssignees === null ||
+                selectedAssignees.includes(executionAssigneeValue(execution))),
+          )
+          .map(executionCategoryName),
+      );
+      return makeFilterOptions(
+        searchMatchedExecutions.map(executionCategoryName),
+        selectedCategories,
+      ).map((option) => ({
+        ...option,
+        available: availableCategories.has(option.value),
+      }));
+    },
+    [
+      searchMatchedExecutions,
+      selectedEnvironments,
+      selectedAssignees,
+      selectedCategories,
+      selectedSuites,
+    ],
+  );
+  const assigneeOptions = useMemo(
+    () => {
+      const labels = new Map([
+        [UNASSIGNED, 'UNASSIGNED'],
+        ...executions
+          .filter((execution) => execution.assigned_to !== null)
+          .map((execution) => [
+            String(execution.assigned_to),
+            assigneeLabel(execution),
+          ]),
+      ]);
+      const availableAssignees = new Set(
+        searchMatchedExecutions
+          .filter(
+            (execution) =>
+              (selectedEnvironments === null ||
+                selectedEnvironments.includes(environmentKey(execution))) &&
+              (selectedSuites === null ||
+                selectedSuites.includes(executionSuiteName(execution))) &&
+              (selectedCategories === null ||
+                selectedCategories.includes(executionCategoryName(execution))),
+          )
+          .map(executionAssigneeValue),
+      );
+      return makeFilterOptions(
+        searchMatchedExecutions.map(executionAssigneeValue),
+        selectedAssignees,
+        labels,
+      ).map((option) => ({
+        ...option,
+        available: availableAssignees.has(option.value),
+      }));
+    },
+    [
+      executions,
+      searchMatchedExecutions,
+      selectedEnvironments,
+      selectedAssignees,
+      selectedCategories,
+      selectedSuites,
+    ],
+  );
+  const environmentOptions = useMemo(() => {
+    const environmentGroupsByKey = new Map(
+      environmentGroups.map((group) => [group.key, group]),
+    );
+    const availableEnvironments = new Set(
+      searchMatchedExecutions
+        .filter(
+          (execution) =>
+            (selectedSuites === null ||
+              selectedSuites.includes(executionSuiteName(execution))) &&
+            (selectedCategories === null ||
+              selectedCategories.includes(executionCategoryName(execution))) &&
+            (selectedAssignees === null ||
+              selectedAssignees.includes(executionAssigneeValue(execution))),
+        )
+        .map(environmentKey),
+    );
+    const labels = new Map(
+      Array.from(environmentGroupsByKey, ([key, group]) => [
+        key,
+        group.label,
+      ]),
+    );
+    return makeFilterOptions(
+      searchMatchedExecutions.map(environmentKey),
+      selectedEnvironments,
+      labels,
+      'UNAVAILABLE ENVIRONMENT',
+    ).map((option) => ({
+      ...option,
+      available: availableEnvironments.has(option.value),
+      environment: environmentGroupsByKey.get(option.value)?.environment,
+    }));
+  }, [
+    environmentGroups,
+    searchMatchedExecutions,
+    selectedAssignees,
+    selectedCategories,
+    selectedEnvironments,
+    selectedSuites,
+  ]);
+
+  const visibleEnvironmentGroups = useMemo(
+    () =>
+      environmentGroups
+        .filter(
+          (group) =>
+            !environmentRegex.error &&
+            (selectedEnvironments === null ||
+              selectedEnvironments.includes(group.key)) &&
+            environmentSearchMatches(
+              group.environment,
+              environmentRegex.expression,
+            ),
+        )
+        .map((group) => {
+          const visibleExecutions = group.executions.filter((execution) => {
+            const suiteName = executionSuiteName(execution);
+            const categoryName = executionCategoryName(execution);
+            const caseName = executionCaseName(execution);
+            const assignee = executionAssigneeValue(execution);
+            return (
+              (selectedSuites === null ||
+                selectedSuites.includes(suiteName)) &&
+              (selectedCategories === null ||
+                selectedCategories.includes(categoryName)) &&
+              !testCaseRegex.error &&
+              (!testCaseRegex.expression ||
+                testCaseRegex.expression.test(caseName)) &&
+              (selectedAssignees === null ||
+                selectedAssignees.includes(assignee))
+            );
+          });
+          const categories = new Map();
+          visibleExecutions.forEach((execution) => {
+            const name =
+              execution.test_case_version?.category_name || 'UNKNOWN CATEGORY';
+            if (!categories.has(name)) {
+              categories.set(name, []);
+            }
+            categories.get(name).push(execution);
+          });
+          return {
+            ...group,
+            categories: [...categories.entries()]
+              .sort(([left], [right]) =>
+                left.localeCompare(right, undefined, { sensitivity: 'base' }),
+              )
+              .map(([name, categoryExecutions]) => ({
+                name,
+                executions: categoryExecutions.sort((left, right) =>
+                  (
+                    left.test_case_version?.name ||
+                    `TEST CASE VERSION ${left.test_case_version_id}`
+                  ).localeCompare(
+                    right.test_case_version?.name ||
+                      `TEST CASE VERSION ${right.test_case_version_id}`,
+                    undefined,
+                    { sensitivity: 'base' },
+                  ),
+                ),
+              })),
+          };
+        })
+        .filter((group) => group.categories.length > 0),
+    [
+      environmentGroups,
+      environmentRegex.error,
+      environmentRegex.expression,
+      selectedEnvironments,
+      testCaseRegex.error,
+      testCaseRegex.expression,
+      selectedAssignees,
+      selectedCategories,
+      selectedSuites,
+    ],
+  );
+
+  const toggleSetValue = (setter, id) =>
+    setter((current) => {
+      const next = new Set(current);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+
+  const clearFilters = () => {
+    setEnvironmentSearch('');
+    setTestCaseSearch('');
+    setSuiteSearch('');
+    setCategorySearch('');
+    setAssigneeSearch('');
+    setSelectedEnvironments(null);
+    setSelectedSuites(null);
+    setSelectedCategories(null);
+    setSelectedAssignees(null);
+  };
+  const hasActiveFilters =
+    Boolean(environmentSearch) ||
+    Boolean(testCaseSearch) ||
+    Boolean(suiteSearch) ||
+    Boolean(categorySearch) ||
+    Boolean(assigneeSearch) ||
+    selectedEnvironments !== null ||
+    selectedSuites !== null ||
+    selectedCategories !== null ||
+    selectedAssignees !== null;
+
+  const updateExecution = (executionId, updates) => {
+    setRun((currentRun) =>
+      currentRun
+        ? {
+            ...currentRun,
+            executions: currentRun.executions.map((execution) =>
+              execution.id === executionId
+                ? { ...execution, ...updates }
+                : execution,
+            ),
+          }
+        : currentRun,
+    );
+  };
+
+  const assignExecutionsToMe = async (executionIds) => {
+    if (!currentUser?.id || executionActionBusy || executionIds.length === 0) {
+      return;
+    }
+    const eligibleExecutionIds = [
+      ...new Set(executionIds.filter((executionId) => {
+        const execution = executions.find((item) => item.id === executionId);
+        return (
+          execution &&
+          !run?.done_at &&
+          !execution.started_at &&
+          !execution.completed_at &&
+          execution.valid
+        );
+      })),
+    ];
+    if (eligibleExecutionIds.length === 0) {
+      return;
+    }
+    setExecutionActionBusy(true);
+    setExecutionActionError('');
+    try {
+      const responses = await api.post('/executions/assign', {
+        execution_ids: eligibleExecutionIds,
+        assigned_to: currentUser.id,
+      });
+      if (
+        !Array.isArray(responses) ||
+        responses.length !== eligibleExecutionIds.length
+      ) {
+        throw new Error('The API did not return every updated assignment.');
+      }
+      responses.forEach((response) =>
+        updateExecution(response.id, {
+          assigned_to: response.assigned_to,
+          revision_number: response.revision_number,
+          revision_created_by: response.revision_created_by,
+          revision_created_by_email: currentUser.email,
+          revision_created_at: response.revision_created_at,
+          assigned_to_first_name: currentUser.first_name,
+          assigned_to_last_name: currentUser.last_name,
+          assigned_to_email: currentUser.email,
+        }),
+      );
+      setSelectedExecutionIds((current) => {
+        const next = new Set(current);
+        eligibleExecutionIds.forEach((id) => next.delete(id));
+        return next;
+      });
+    } catch (requestError) {
+      setExecutionActionError(
+        requestError.message || 'Unable to assign executions.',
+      );
+    } finally {
+      setExecutionActionBusy(false);
+    }
+  };
+
+  const toggleExecutionSelection = (executionId) => {
+    setSelectedExecutionIds((current) => {
+      const next = new Set(current);
+      if (next.has(executionId)) {
+        next.delete(executionId);
+      } else {
+        next.add(executionId);
+      }
+      return next;
+    });
+  };
+
+  const startExecution = async (execution) => {
+    if (executionActionBusy) {
+      return;
+    }
+    setExecutionActionBusy(true);
+    setExecutionActionError('');
+    try {
+      const responses = await api.post(
+        `/executions/${execution.id}/start`,
+        {},
+      );
+      if (!Array.isArray(responses) || responses.length === 0) {
+        throw new Error('The API did not return the started execution.');
+      }
+      updateExecution(execution.id, {
+        started_at: responses[0].started_at,
+        started_by: responses[0].started_by,
+        assigned_to: responses[0].assigned_to,
+        revision_number: responses[0].revision_number,
+        revision_created_by: responses[0].revision_created_by,
+        revision_created_by_email: currentUser?.email || null,
+        revision_created_at: responses[0].revision_created_at,
+        assigned_to_first_name:
+          execution.assigned_to === null
+            ? currentUser?.first_name
+            : execution.assigned_to_first_name,
+        assigned_to_last_name:
+          execution.assigned_to === null
+            ? currentUser?.last_name
+            : execution.assigned_to_last_name,
+        assigned_to_email:
+          execution.assigned_to === null
+            ? currentUser?.email
+            : execution.assigned_to_email,
+      });
+      setSelectedExecutionIds((current) => {
+        const next = new Set(current);
+        next.delete(execution.id);
+        return next;
+      });
+      setSelectedExecutionId(execution.id);
+    } catch (requestError) {
+      setExecutionActionError(
+        requestError.message || 'Unable to start execution.',
+      );
+    } finally {
+      setExecutionActionBusy(false);
+    }
+  };
+
+  const selectedExecution = executions.find(
+    (execution) => execution.id === selectedExecutionId,
+  );
+  const assignedToMeFilterActive =
+    Boolean(currentUser?.id) &&
+    selectedAssignees?.length === 1 &&
+    selectedAssignees[0] === String(currentUser.id);
+  const completedExecutionCount = executions.filter(
+    (execution) => execution.completed_at,
+  ).length;
+
+  return (
+    <main className="dashboard-container run-executions-page">
+      <div className="run-execution-sticky-header">
+        <button
+          className="project-form-back"
+          type="button"
+          onClick={() => navigate(`/projects/${run?.project_id || ''}`)}
+        >
+          &lt; BACK TO PROJECT RUNS
+        </button>
+        <header className="dashboard-heading">
+          <div>
+            <p className="eyebrow">TEST EXECUTION / RUN</p>
+            <h2>{run?.name || 'RUN EXECUTIONS'}</h2>
+            <p className="project-runs-client">
+              {project?.name || 'PROJECT'} · {completedExecutionCount} / {executions.length} COMPLETED
+            </p>
+          </div>
+          <div className="run-execution-heading-actions">
+            <button
+              className="run-execution-assignee-toggle"
+              type="button"
+              role="switch"
+              aria-checked={assignedToMeFilterActive}
+              aria-label="Show executions assigned to me"
+              title={
+                assignedToMeFilterActive
+                  ? 'Showing executions assigned to you'
+                  : 'Show only executions assigned to you'
+              }
+              disabled={!currentUser?.id}
+              onClick={() =>
+                setSelectedAssignees(
+                  assignedToMeFilterActive
+                    ? null
+                    : [String(currentUser.id)],
+                )
+              }
+            >
+              <span className="run-execution-assignee-switch" aria-hidden="true">
+                <span />
+              </span>
+              <span>ASSIGNED TO ME</span>
+            </button>
+          <div className="run-execution-preferences" ref={preferencesRef}>
+            <button
+              className="run-execution-preferences-trigger"
+              type="button"
+              aria-label="Preferences"
+              title="Preferences"
+              aria-expanded={preferencesOpen}
+              aria-controls="run-execution-preferences-panel"
+              onClick={() => setPreferencesOpen((open) => !open)}
+            >
+              <VscGear aria-hidden="true" />
+            </button>
+          {preferencesOpen && (
+            <section
+              className="run-execution-preferences-panel"
+              id="run-execution-preferences-panel"
+              aria-label="Run execution preferences"
+            >
+              <button
+                className="run-execution-preferences-option"
+                type="button"
+                disabled={!run}
+                onClick={() => {
+                  setPreferencesOpen(false);
+                  if (run) {
+                    navigate(
+                      `/projects/${run.project_id}/runs/${run.id}/edit`,
+                    );
+                  }
+                }}
+              >
+                ADD TEST CASES
+              </button>
+              <button
+                className="run-execution-preferences-option"
+                type="button"
+                aria-expanded={environmentPreferencesOpen}
+                onClick={() =>
+                  setEnvironmentPreferencesOpen((open) => !open)
+                }
+              >
+                ENVIRONMENT FIELDS
+              </button>
+              {environmentPreferencesOpen && (
+                <div className="run-execution-preferences-fields">
+                  <p>Choose which fields appear for each environment shape.</p>
+                  {environmentShapeOptions.every(
+                    (shape) => shape.fields.length === 0,
+                  ) ? (
+                    <p className="run-execution-preferences-empty">
+                      No environment fields are available.
+                    </p>
+                  ) : (
+                    environmentShapeOptions.map((shape) => {
+                      const hiddenFields = new Set(
+                        hiddenFieldsForShape(hiddenEnvironmentFields, shape.key),
+                      );
+                      return (
+                        <fieldset
+                          className="run-execution-preferences-shape"
+                          key={shape.key}
+                        >
+                          <legend>{shape.label}</legend>
+                          {shape.fields.length === 0 ? (
+                            <p>No fields defined for this shape.</p>
+                          ) : (
+                            <div className="run-execution-preferences-options">
+                              {shape.fields.map((field) => (
+                                <label key={field}>
+                                  <input
+                                    type="checkbox"
+                                    checked={!hiddenFields.has(field)}
+                                    onChange={() =>
+                                      setHiddenEnvironmentFields((current) => {
+                                        const nextHiddenFields = new Set(
+                                          current[shape.key] ??
+                                            current['*'] ??
+                                            [],
+                                        );
+                                        if (nextHiddenFields.has(field)) {
+                                          nextHiddenFields.delete(field);
+                                        } else {
+                                          nextHiddenFields.add(field);
+                                        }
+                                        return {
+                                          ...current,
+                                          [shape.key]: [...nextHiddenFields],
+                                        };
+                                      })
+                                    }
+                                  />
+                                  <span>{field}</span>
+                                </label>
+                              ))}
+                            </div>
+                          )}
+                        </fieldset>
+                      );
+                    })
+                  )}
+                  <button
+                    className="run-execution-preferences-reset"
+                    type="button"
+                    disabled={Object.keys(hiddenEnvironmentFields).length === 0}
+                    onClick={() => setHiddenEnvironmentFields({})}
+                  >
+                    SHOW ALL FIELDS
+                  </button>
+                  {preferencesError && (
+                    <p className="run-execution-preferences-error" role="alert">
+                      {preferencesError}
+                    </p>
+                  )}
+                </div>
+              )}
+            </section>
+            )}
+          </div>
+          </div>
+        </header>
+        {!loading && run && !error && (
+          <div className="run-execution-bulk-toolbar">
+            <span>
+              {selectedExecutionIds.size
+                ? `${selectedExecutionIds.size} SELECTED`
+                : 'SELECT TEST CASES TO ASSIGN'}
+            </span>
+            <button
+              className="run-execution-assign-selected"
+              type="button"
+              aria-label="Assign selected executions to me"
+              title="Assign selected executions to me"
+              disabled={
+                !currentUser?.id ||
+                selectedExecutionIds.size === 0 ||
+                executionActionBusy
+              }
+              onClick={() =>
+                assignExecutionsToMe([...selectedExecutionIds])
+              }
+            >
+              <VscAccount aria-hidden="true" />
+            </button>
+          </div>
+        )}
+      </div>
+
+      {loading && <p className="table-message">LOADING EXECUTIONS...</p>}
+      {error && (
+        <div className="table-message error-message" role="alert">
+          <span>{error}</span>
+          {!loading && (
+            <button
+              className="technical-button technical-button-secondary"
+              type="button"
+              onClick={() => setRetryKey((current) => current + 1)}
+            >
+              RETRY
+            </button>
+          )}
+        </div>
+      )}
+      {!loading && run && !error && (
+        <>
+          <div
+            className={`run-execution-filter-shell${filtersOpen ? ' is-open' : ''}`}
+          >
+            <button
+              className="run-execution-pane-toggle"
+              type="button"
+              aria-label={filtersOpen ? 'Hide filters pane' : 'Show filters pane'}
+              title={filtersOpen ? 'Hide filters pane' : 'Show filters pane'}
+              aria-expanded={filtersOpen}
+              aria-controls="run-execution-filter-pane"
+              onClick={() => setFiltersOpen((open) => !open)}
+            >
+              {filtersOpen ? (
+                <VscLayoutSidebarRightOff aria-hidden="true" />
+              ) : (
+                <VscLayoutSidebarRight aria-hidden="true" />
+              )}
+            </button>
+            <aside
+              className="run-execution-filter-pane"
+              id="run-execution-filter-pane"
+              aria-label="Execution filters"
+            >
+              <div className="run-execution-filter-pane-heading">
+                <h3>FILTERS</h3>
+                <div className="run-execution-filter-pane-actions">
+                  <button
+                    className="run-execution-clear-filters"
+                    type="button"
+                    title="Clear all filters"
+                    aria-label="Clear all filters"
+                    disabled={!hasActiveFilters}
+                    onClick={clearFilters}
+                  >
+                    <VscClearAll aria-hidden="true" />
+                  </button>
+                  <button
+                    className="run-execution-clear-filters"
+                    type="button"
+                    title="Hide filters pane"
+                    aria-label="Hide filters pane"
+                    onClick={() => setFiltersOpen(false)}
+                  >
+                    <VscClose aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              <ExecutionSlicer
+                label="ASSIGNEES"
+                options={assigneeOptions}
+                selectedValues={selectedAssignees}
+                onChange={setSelectedAssignees}
+                search={assigneeSearch}
+                onSearchChange={setAssigneeSearch}
+                searchResult={assigneeRegex}
+              />
+              <ExecutionSlicer
+                label="ENVIRONMENTS"
+                options={environmentOptions}
+                selectedValues={selectedEnvironments}
+                onChange={setSelectedEnvironments}
+                search={environmentSearch}
+                onSearchChange={setEnvironmentSearch}
+                searchResult={environmentRegex}
+                matches={(option, expression) =>
+                  option.environment === undefined
+                    ? expression.test(option.label)
+                    : environmentSearchMatches(option.environment, expression)
+                }
+              />
+              <ExecutionSlicer
+                label="TEST SUITES"
+                options={suiteOptions}
+                selectedValues={selectedSuites}
+                onChange={setSelectedSuites}
+                search={suiteSearch}
+                onSearchChange={setSuiteSearch}
+                searchResult={suiteRegex}
+              />
+              <ExecutionSlicer
+                label="CATEGORIES"
+                options={categoryOptions}
+                selectedValues={selectedCategories}
+                onChange={setSelectedCategories}
+                search={categorySearch}
+                onSearchChange={setCategorySearch}
+                searchResult={categoryRegex}
+              />
+              <ExecutionRegexFilter
+                label="TEST CASES"
+                value={testCaseSearch}
+                onChange={setTestCaseSearch}
+                result={testCaseRegex}
+              />
+            </aside>
+          </div>
+          {executionActionError && (
+            <p className="table-message error-message" role="alert">
+              {executionActionError}
+            </p>
+          )}
+
+          {executions.length === 0 ? (
+            <p className="table-message">THIS RUN HAS NO EXECUTIONS</p>
+          ) : visibleEnvironmentGroups.length === 0 ? (
+            <p className="table-message">NO EXECUTIONS MATCH THE SELECTED FILTERS</p>
+          ) : (
+            <div className="run-execution-environments">
+              {visibleEnvironmentGroups.map((group, index) => (
+                <Fragment key={group.key}>
+                  {(index === 0 ||
+                    visibleEnvironmentGroups[index - 1].shapeKey !==
+                      group.shapeKey) && (
+                    <div className="run-execution-shape-divider">
+                      <span>{group.shapeLabel}</span>
+                    </div>
+                  )}
+                  <section className="run-execution-environment">
+                  <button
+                    className="run-execution-environment-heading"
+                    type="button"
+                    aria-expanded={expandedEnvironments.has(group.key)}
+                    onClick={() =>
+                      toggleSetValue(setExpandedEnvironments, group.key)
+                    }
+                  >
+                    {expandedEnvironments.has(group.key) ? (
+                      <VscChevronDown aria-hidden="true" />
+                    ) : (
+                      <VscChevronRight aria-hidden="true" />
+                    )}
+                    <span className="run-execution-environment-fields">
+                      {group.fields.length > 0
+                        ? group.fields.map(([name, value]) => (
+                            <span key={name}>
+                              <b>{name}:</b> {formatEnvironmentValue(value)}
+                            </span>
+                          ))
+                        : <span>{group.label}</span>}
+                    </span>
+                    <small>
+                      {group.categories.reduce(
+                        (total, category) =>
+                          total + category.executions.length,
+                        0,
+                      )}{' '}
+                      EXECUTIONS
+                    </small>
+                  </button>
+                  {expandedEnvironments.has(group.key) && (
+                    <div className="run-execution-environment-content">
+                      {group.categories.map((category) => (
+                        <section
+                          className="run-execution-category"
+                          key={category.name}
+                        >
+                          <header className="run-execution-category-heading">
+                            <h3>{category.name}</h3>
+                            <span>
+                              {category.executions.length}{' '}
+                              {category.executions.length === 1
+                                ? 'TEST CASE'
+                                : 'TEST CASES'}
+                            </span>
+                          </header>
+                          <div className="run-execution-table-wrap">
+                            <table className="run-execution-table">
+                              <thead>
+                                <tr>
+                                  <th scope="col">SELECT</th>
+                                  <th scope="col">TEST CASE</th>
+                                  <th scope="col">TEST SUITE</th>
+                                  <th scope="col">ASSIGNED TO</th>
+                                  <th scope="col">ACTIONS</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {category.executions.map((execution) => {
+                                  const version = execution.test_case_version;
+                                  const caseName =
+                                    version?.name ||
+                                    `TEST CASE VERSION ${execution.test_case_version_id}`;
+                                  const canAssign =
+                                    Boolean(currentUser?.id) &&
+                                    !run.done_at &&
+                                    !execution.started_at &&
+                                    execution.valid;
+                                  const assignedToMe =
+                                    Boolean(currentUser?.id) &&
+                                    execution.assigned_to === currentUser.id;
+                                  const canStart =
+                                    Boolean(run.started_at) &&
+                                    !run.done_at &&
+                                    execution.valid &&
+                                    !execution.started_at &&
+                                    assignedToMe;
+                                  return (
+                                    <tr
+                                      key={execution.id}
+                                      onDoubleClick={(event) => {
+                                        if (
+                                          event.target instanceof Element &&
+                                          event.target.closest(
+                                            'button, input, select, a, textarea, label',
+                                          )
+                                        ) {
+                                          return;
+                                        }
+                                        setSelectedExecutionId(execution.id);
+                                      }}
+                                    >
+                                      <td>
+                                        <input
+                                          type="checkbox"
+                                          aria-label={`Select ${caseName} for bulk assignment`}
+                                          checked={selectedExecutionIds.has(execution.id)}
+                                          disabled={!canAssign}
+                                          onChange={() =>
+                                            toggleExecutionSelection(execution.id)
+                                          }
+                                        />
+                                      </td>
+                                      <th scope="row">
+                                        <button
+                                          className="run-execution-case-link"
+                                          type="button"
+                                          onClick={() =>
+                                            setSelectedExecutionId(execution.id)
+                                          }
+                                        >
+                                          {caseName}
+                                        </button>
+                                      </th>
+                                      <td>
+                                        {execution.test_suite_name ||
+                                          version?.test_suite_name ||
+                                          'UNKNOWN SUITE'}
+                                      </td>
+                                      <td>{assigneeLabel(execution)}</td>
+                                      <td>
+                                        <div className="project-run-actions">
+                                          {execution.completed_at ? (
+                                            <span className="run-execution-running">
+                                              COMPLETED
+                                            </span>
+                                          ) : execution.started_at ? (
+                                            <span className="run-execution-running">
+                                              RUNNING
+                                            </span>
+                                          ) : !run.done_at && (
+                                            assignedToMe ? (
+                                              <button
+                                                className="technical-button run-execution-row-action"
+                                                type="button"
+                                                aria-label={`Start execution ${execution.id}`}
+                                                title={
+                                                  canStart
+                                                    ? 'Start execution and open the execution wizard'
+                                                    : 'Start the run before starting this execution'
+                                                }
+                                                disabled={!canStart || executionActionBusy}
+                                                onClick={() => startExecution(execution)}
+                                              >
+                                                <VscDebugStart aria-hidden="true" />
+                                                START
+                                              </button>
+                                            ) : (
+                                              <button
+                                                className="technical-button technical-button-secondary run-execution-row-action"
+                                                type="button"
+                                                aria-label={`Assign execution ${execution.id} to me`}
+                                                title="Assign this execution to me"
+                                                disabled={!canAssign || executionActionBusy}
+                                                onClick={() =>
+                                                  assignExecutionsToMe([execution.id])
+                                                }
+                                              >
+                                                <VscAccount aria-hidden="true" />
+                                                ASSIGN TO ME
+                                              </button>
+                                            )
+                                          )}
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </section>
+                      ))}
+                    </div>
+                  )}
+                  </section>
+                </Fragment>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      {selectedExecution && (
+        <ExecutionDetailsDialog
+          key={selectedExecution.id}
+          run={run}
+          execution={selectedExecution}
+          currentUser={currentUser}
+          onClose={() => setSelectedExecutionId(null)}
+          onExecutionUpdated={updateExecution}
+        />
+      )}
+    </main>
+  );
+}
+
+export default RunExecutionsPage;
