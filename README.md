@@ -10,6 +10,12 @@ test execution.
 - [Backend architecture and domain model](docs/architecture.md) describes the
   application layers, API conventions, data model, and links to the current
   identity, security, project, catalog, and execution contracts.
+- [Backend API reference](docs/backend_api_reference.md) indexes the API
+  routes; the running FastAPI OpenAPI page remains authoritative for schemas.
+- [Backend operations and configuration](docs/backend_operations.md) covers
+  Compose settings, startup, health, and backup boundaries.
+- [Database and migrations](docs/database_migrations.md) records the current
+  migration chain and schema-authority cautions.
 - [Test execution architecture](docs/architecture_test_execution.md) documents
   implemented runs and executions, revision history, attachment timeline,
   completion workflow, permissions, and API contract.
@@ -131,5 +137,5 @@ for the logging boundary.
 Run the backend regression tests with:
 
 ```sh
-.venv/bin/python -m unittest discover -s app/tests -v
+.venv/bin/python -m unittest discover -s tests -v
 ```
