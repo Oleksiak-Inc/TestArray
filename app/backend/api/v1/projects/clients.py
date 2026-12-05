@@ -1,5 +1,5 @@
 # system imports
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 # app imports
@@ -7,7 +7,8 @@ from app.database.session import get_db
 from app.backend.schemas.projects.clients import (
     ClientCreateRequest,
     ClientCreateServiceRequest,
-    ClientFilterParams,
+    ClientQueryRequest,
+    ClientQueryServiceRequest,
     ClientResponse,
     ClientUpdateRequest,
 )
@@ -41,19 +42,17 @@ def client_create(
 
 @router.post("/clients/query", response_model=list[ClientResponse])
 def query_clients(
-    queries: list[ClientFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: ClientQueryRequest,
     db: Session = Depends(get_db),
     permission_check: PlatformAuthorizationResponse = Depends(
         has_permission(permission=PlatformPermission.CLIENT_PROJECT_READ)
     ),
 ):
     return ClientService(db).query(
-        queries,
-        user_id=permission_check.user_id,
-        offset=offset,
-        limit=limit,
+        ClientQueryServiceRequest(
+            **request.model_dump(),
+            user_id=permission_check.user_id,
+        )
     )
 
 

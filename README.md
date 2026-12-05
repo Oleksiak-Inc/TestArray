@@ -81,9 +81,10 @@ To stop the stack, press Ctrl+C. To stop it in the background, use
 remove host-stored uploads.
 
 The backend configuration is defined in [config.py](app/utils/config.py).
-For manual non-container development, configure its required environment
-values and run the [backend](app/run.py) and [logger](app/logger_service.py)
-as separate processes.
+For manual non-container development, copy
+[.env.development.example](.env.development.example) to `.env.development`,
+replace its placeholder credentials, and run the [backend](app/run.py) and
+[logger](app/logger_service.py) as separate processes.
 
 The application lifespan seeds permission catalogs, project roles, platform
 groups, and configured platform users. Database migrations are managed with

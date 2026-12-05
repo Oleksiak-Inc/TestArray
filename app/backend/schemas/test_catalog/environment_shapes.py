@@ -2,6 +2,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.backend.schemas.common import PaginationQueryParams
 
 class EnvironmentShapeCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -26,12 +27,14 @@ class EnvironmentShapeFilterParams(BaseModel):
     environment_shape: dict[str, Any] | None = None
 
 
-class EnvironmentShapeQueryServiceRequest(BaseModel):
+class EnvironmentShapeQueryRequest(PaginationQueryParams):
     model_config = ConfigDict(extra="forbid")
 
     queries: list[EnvironmentShapeFilterParams]
-    offset: int = Field(ge=0)
-    limit: int = Field(gt=0, le=500)
+
+
+class EnvironmentShapeQueryServiceRequest(EnvironmentShapeQueryRequest):
+    pass
 
 
 class EnvironmentShapeResponse(BaseModel):

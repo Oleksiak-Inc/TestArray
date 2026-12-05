@@ -8,7 +8,6 @@ from app.backend.schemas.identity.user import UserCreateRequest
 from app.backend.services.identity.platform_admin_audit import (
     record_platform_admin_audit,
 )
-from app.backend.services.identity.user import UserService
 from app.database.model.identity.platform_admin_bootstrap_state import (
     PlatformAdminBootstrapState,
 )
@@ -17,6 +16,7 @@ from app.database.model.identity.user_groups import UserGroups
 from app.database.model.identity.users import Users
 from app.database.session import SessionLocal
 from app.utils.config import settings
+from app.utils.security.password import PasswordHasher
 
 
 def main() -> int:
@@ -86,7 +86,17 @@ def main() -> int:
                     "once to apply its bootstrap first."
                 )
 
-            user = UserService(db).create_in_transaction(user_request)
+            email = str(user_request.email).lower()
+            if db.query(Users.id).filter(Users.email == email).first():
+                raise ValueError(f"User with email '{email}' already exists.")
+            user = Users(
+                first_name=user_request.first_name,
+                last_name=user_request.last_name,
+                email=email,
+                password=PasswordHasher.hash(user_request.password),
+            )
+            db.add(user)
+            db.flush()
             user.active = True
             db.add(GroupsMembers(user_id=user.id, group_id=super_group.id))
             db.flush()

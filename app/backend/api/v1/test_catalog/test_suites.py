@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.backend.api.v1.identity.platform_authorization import has_permission
@@ -10,7 +10,8 @@ from app.backend.schemas.test_catalog.test_suites import (
     TestSuiteCreateRequest,
     TestSuiteCreateServiceRequest,
     TestSuiteDeleteServiceRequest,
-    TestSuiteFilterParams,
+    TestSuiteQueryRequest,
+    TestSuiteQueryServiceRequest,
     TestSuiteResponse,
     TestSuiteSummaryResponse,
 )
@@ -75,17 +76,15 @@ def delete_test_suite(
 
 @router.post("/test-suites/query", response_model=list[TestSuiteResponse])
 def query_test_suites(
-    queries: list[TestSuiteFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: TestSuiteQueryRequest,
     db: Session = Depends(get_db),
     permission_check: PlatformAuthorizationResponse = Depends(
         has_permission(permission=PlatformPermission.TEST_CATALOG_READ)
     ),
 ) -> list[TestSuiteResponse]:
     return TestSuiteService(db).query(
-        queries,
-        user_id=permission_check.user_id,
-        offset=offset,
-        limit=limit,
+        TestSuiteQueryServiceRequest(
+            **request.model_dump(),
+            user_id=permission_check.user_id,
+        )
     )

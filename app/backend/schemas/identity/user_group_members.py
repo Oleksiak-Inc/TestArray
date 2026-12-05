@@ -1,6 +1,6 @@
 from pydantic import BaseModel
 
-from app.backend.schemas.common import BaseSchema
+from app.backend.schemas.common import BaseSchema, PaginationQueryParams
 
 class GroupMemberActionRequest(BaseModel):
     user_id: int
@@ -12,9 +12,27 @@ class GroupMembershipReplacementRequest(BaseModel):
     group_ids: list[int]
 
 
+class GroupMembershipReplacementServiceRequest(GroupMembershipReplacementRequest):
+    actor_user_id: int
+
+
+class GroupMemberActionsServiceRequest(BaseModel):
+    actions: list[GroupMemberActionRequest]
+    actor_user_id: int
+
+
 class GroupMemberFilterParams(BaseSchema):
     user_id: list[int] | None = None
     group_id: list[int] | None = None
+
+
+class GroupMemberQueryRequest(PaginationQueryParams):
+    queries: list[GroupMemberFilterParams]
+
+
+class GroupMemberQueryServiceRequest(GroupMemberQueryRequest):
+    pass
+
 
 class GroupMemberResponse(BaseModel):
     user_id: int

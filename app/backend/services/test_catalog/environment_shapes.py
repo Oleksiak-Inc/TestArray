@@ -20,12 +20,54 @@ class EnvironmentShapesService:
     def __init__(self, db: Session):
         self.db = db
 
-    @staticmethod
-    def validate_contract(contract: dict[str, Any]) -> None:
+    def query(
+        self,
+        request: EnvironmentShapeQueryServiceRequest,
+    ) -> list[EnvironmentShapeResponse]:
+        if not request.queries:
+            return []
+
+        alternatives = []
+        for query_request in request.queries:
+            conditions = []
+            if query_request.environment_shape_ids is not None:
+                conditions.append(
+                    EnvironmentShapes.id.in_(query_request.environment_shape_ids)
+                )
+            if query_request.environment_shape is not None:
+                conditions.append(
+                    EnvironmentShapes.environment_shape
+                    == query_request.environment_shape
+                )
+            alternatives.append(and_(*conditions) if conditions else true())
+
+        shapes = (
+            self.db.query(EnvironmentShapes)
+            .filter(or_(*alternatives))
+            .order_by(EnvironmentShapes.id)
+            .offset(request.offset)
+            .limit(request.limit)
+            .all()
+        )
+        return [
+            EnvironmentShapeResponse(
+                id=shape.id,
+                environment_shape=shape.environment_shape,
+            )
+            for shape in shapes
+        ]
+
+    def create(
+        self,
+        request: EnvironmentShapeCreateRequest,
+    ) -> EnvironmentShapeResponse:
+        contract = request.environment_shape
         try:
             Draft202012Validator.check_schema(contract)
         except SchemaError as exc:
-            raise ValueError(f"Invalid environment-shape schema: {exc.message}") from exc
+            raise ValueError(
+                f"Invalid environment-shape schema: {exc.message}"
+            ) from exc
 
         if contract.get("type") != "object":
             raise ValueError("An environment shape must describe a JSON object.")
@@ -72,49 +114,6 @@ class EnvironmentShapesService:
                 schemas_to_check.extend(schema_node.values())
             elif isinstance(schema_node, list):
                 schemas_to_check.extend(schema_node)
-
-    def query(
-        self,
-        request: EnvironmentShapeQueryServiceRequest,
-    ) -> list[EnvironmentShapeResponse]:
-        if not request.queries:
-            return []
-
-        alternatives = []
-        for query_request in request.queries:
-            conditions = []
-            if query_request.environment_shape_ids is not None:
-                conditions.append(
-                    EnvironmentShapes.id.in_(query_request.environment_shape_ids)
-                )
-            if query_request.environment_shape is not None:
-                conditions.append(
-                    EnvironmentShapes.environment_shape
-                    == query_request.environment_shape
-                )
-            alternatives.append(and_(*conditions) if conditions else true())
-
-        shapes = (
-            self.db.query(EnvironmentShapes)
-            .filter(or_(*alternatives))
-            .order_by(EnvironmentShapes.id)
-            .offset(request.offset)
-            .limit(request.limit)
-            .all()
-        )
-        return [
-            EnvironmentShapeResponse(
-                id=shape.id,
-                environment_shape=shape.environment_shape,
-            )
-            for shape in shapes
-        ]
-
-    def create(
-        self,
-        request: EnvironmentShapeCreateRequest,
-    ) -> EnvironmentShapeResponse:
-        self.validate_contract(request.environment_shape)
         existing_shapes = (
             self.db.query(EnvironmentShapes)
             .filter(
@@ -146,7 +145,59 @@ class EnvironmentShapesService:
         self,
         request: EnvironmentShapeUpdateRequest,
     ) -> EnvironmentShapeResponse:
-        self.validate_contract(request.environment_shape)
+        contract = request.environment_shape
+        try:
+            Draft202012Validator.check_schema(contract)
+        except SchemaError as exc:
+            raise ValueError(
+                f"Invalid environment-shape schema: {exc.message}"
+            ) from exc
+
+        if contract.get("type") != "object":
+            raise ValueError("An environment shape must describe a JSON object.")
+        properties = contract.get("properties")
+        if not isinstance(properties, dict):
+            raise ValueError("An environment shape must define a properties object.")
+        if contract.get("additionalProperties") is not False:
+            raise ValueError(
+                "Environment-shape objects must reject additional properties."
+            )
+
+        for property_name, property_schema in properties.items():
+            if not isinstance(property_schema, dict):
+                raise ValueError(
+                    f"Environment property {property_name!r} must have a schema."
+                )
+            if property_schema.get("x-mutability") not in {"mutable", "immutable"}:
+                raise ValueError(
+                    f"Environment property {property_name!r} must specify "
+                    "x-mutability as mutable or immutable."
+                )
+
+        schemas_to_check: list[Any] = [contract]
+        while schemas_to_check:
+            schema_node = schemas_to_check.pop()
+            if isinstance(schema_node, dict):
+                schema_type = schema_node.get("type")
+                is_object_schema = (
+                    schema_type == "object"
+                    or (
+                        isinstance(schema_type, list)
+                        and "object" in schema_type
+                    )
+                    or "properties" in schema_node
+                )
+                if (
+                    is_object_schema
+                    and schema_node.get("additionalProperties") is not False
+                ):
+                    raise ValueError(
+                        "Every object in an environment shape must reject "
+                        "additional properties."
+                    )
+                schemas_to_check.extend(schema_node.values())
+            elif isinstance(schema_node, list):
+                schemas_to_check.extend(schema_node)
         shape = (
             self.db.query(EnvironmentShapes)
             .filter(EnvironmentShapes.id == request.environment_shape_id)

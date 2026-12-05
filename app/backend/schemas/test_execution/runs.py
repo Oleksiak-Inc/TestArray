@@ -13,6 +13,7 @@ from pydantic import (
 )
 
 from app.backend.schemas.test_catalog.statuses import StatusResponse
+from app.backend.schemas.common import PaginationQueryParams
 from app.backend.schemas.test_catalog.test_case_versions import (
     TestCaseVersionResponse,
 )
@@ -123,7 +124,7 @@ class ExecutionCompleteServiceRequest(BaseModel):
     user_id: int
 
 
-class ExecutionHistoryQueryRequest(BaseModel):
+class ExecutionHistoryQueryRequest(PaginationQueryParams):
     model_config = ConfigDict(extra="forbid")
 
     execution_ids: list[int] = Field(min_length=1, max_length=100)
@@ -140,8 +141,6 @@ class ExecutionHistoryQueryRequest(BaseModel):
 
 class ExecutionHistoryQueryServiceRequest(ExecutionHistoryQueryRequest):
     user_id: int
-    offset: int = Field(ge=0)
-    limit: int = Field(gt=0, le=500)
 
 
 class ExecutionHistoryAttachmentResponse(BaseModel):
@@ -225,13 +224,14 @@ class ExecutionAttachmentsFilterParams(BaseModel):
     execution_ids: list[int] = Field(min_length=1)
 
 
-class ExecutionAttachmentsQueryServiceRequest(BaseModel):
+class ExecutionAttachmentsQueryRequest(PaginationQueryParams):
     model_config = ConfigDict(extra="forbid")
 
     queries: list[ExecutionAttachmentsFilterParams]
+
+
+class ExecutionAttachmentsQueryServiceRequest(ExecutionAttachmentsQueryRequest):
     user_id: int
-    offset: int = Field(ge=0)
-    limit: int = Field(gt=0, le=500)
 
 
 class RunCreateResponse(BaseModel):
@@ -260,13 +260,14 @@ class RunFilterParams(BaseModel):
     project_id: list[int] | None = None
 
 
-class RunQueryServiceRequest(BaseModel):
+class RunQueryRequest(PaginationQueryParams):
     model_config = ConfigDict(extra="forbid")
 
     queries: list[RunFilterParams]
+
+
+class RunQueryServiceRequest(RunQueryRequest):
     user_id: int
-    offset: int = Field(ge=0)
-    limit: int = Field(gt=0, le=500)
 
 
 class RunTestCaseVersionResponse(TestCaseVersionResponse):

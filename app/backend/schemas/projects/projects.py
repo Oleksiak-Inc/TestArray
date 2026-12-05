@@ -1,6 +1,6 @@
 from pydantic import BaseModel
 
-from app.backend.schemas.common import BaseSchema
+from app.backend.schemas.common import BaseSchema, PaginationQueryParams
 
 class ProjectCreateRequest(BaseModel):
     name: str
@@ -18,6 +18,15 @@ class ProjectFilterParams(BaseSchema):
     client_id: int | None = None
     creator_id: int | None = None
 
+
+class ProjectQueryRequest(PaginationQueryParams):
+    queries: list[ProjectFilterParams]
+
+
+class ProjectQueryServiceRequest(ProjectQueryRequest):
+    user_id: int
+
+
 class ProjectResponse(BaseModel):
     id: int
     name: str
@@ -34,3 +43,11 @@ class ProjectUserResponse(BaseModel):
 
 class ProjectUserFilterParams(BaseSchema):
     project_id: list[int] | None = None
+
+
+class ProjectUserQueryRequest(PaginationQueryParams):
+    queries: list[ProjectUserFilterParams]
+
+
+class ProjectUserQueryServiceRequest(ProjectUserQueryRequest):
+    requester_id: int

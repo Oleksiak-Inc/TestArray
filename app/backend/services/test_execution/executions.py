@@ -75,114 +75,6 @@ class ExecutionService:
         self.db = db
         self.project_permission_queries = ProjectPermissionQueries(db)
 
-    def latest_revision(self, execution_id: int) -> ExecutionRevisions:
-        revision = (
-            self.db.query(ExecutionRevisions)
-            .filter(ExecutionRevisions.execution_id == execution_id)
-            .order_by(ExecutionRevisions.revision_number.desc())
-            .first()
-        )
-        if revision is None:
-            raise RuntimeError(
-                f"Execution {execution_id} has no initial revision."
-            )
-        return revision
-
-    def add_revision(
-        self,
-        execution: Executions,
-        *,
-        actor_id: int,
-        action: str,
-        current: ExecutionRevisions | None = None,
-        **changes: Any,
-    ) -> ExecutionRevisions:
-        state_fields = (
-            "assigned_to",
-            "started_at",
-            "started_by",
-            "completed_at",
-            "completed_by",
-            "status_id",
-            "actual_result",
-            "environment",
-            "valid",
-        )
-        state: dict[str, Any] = {}
-        for field in state_fields:
-            if field in changes:
-                state[field] = deepcopy(changes[field])
-            elif current is not None:
-                state[field] = deepcopy(getattr(current, field))
-            else:
-                state[field] = None if field != "valid" else True
-
-        revision_number = (
-            self.db.query(func.coalesce(func.max(ExecutionRevisions.revision_number), 0))
-            .filter(ExecutionRevisions.execution_id == execution.id)
-            .scalar()
-            + 1
-        )
-        execution.timeline_sequence += 1
-        revision = ExecutionRevisions(
-            execution_id=execution.id,
-            revision_number=revision_number,
-            timeline_sequence=execution.timeline_sequence,
-            action=action,
-            created_at=datetime.now(timezone.utc),
-            created_by=actor_id,
-            **state,
-        )
-        self.db.add(revision)
-        self.db.flush()
-        return revision
-
-    def lock_execution_for_write(
-        self,
-        execution_id: int,
-        user_id: int,
-    ) -> tuple[Executions, Runs]:
-        accessible_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=user_id,
-            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
-        )
-        run_id = (
-            self.db.query(Executions.run_id)
-            .filter(Executions.id == execution_id)
-            .scalar()
-        )
-        if run_id is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        run = (
-            self.db.query(Runs)
-            .filter(
-                Runs.id == run_id,
-                Runs.project_id.in_(accessible_project_ids),
-            )
-            .with_for_update()
-            .first()
-        )
-        if run is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        execution = (
-            self.db.query(Executions)
-            .filter(
-                Executions.id == execution_id,
-                Executions.run_id == run.id,
-            )
-            .with_for_update()
-            .first()
-        )
-        if execution is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        return execution, run
-
     def get(
         self,
         request: ExecutionGetServiceRequest,
@@ -352,9 +244,29 @@ class ExecutionService:
             )
 
         test_case_version = (
-            self.version_response_with_statuses(
-                visible_version,
-                possible_statuses,
+            RunTestCaseVersionResponse(
+                id=visible_version.id,
+                test_case_id=visible_version.test_case_id,
+                created_by=visible_version.created_by,
+                category_id=visible_version.test_case.category_id,
+                category_name=visible_version.test_case.category.name,
+                test_suite_name=visible_version.test_case.category.test_suite.name,
+                status_set_id=visible_version.status_set_id,
+                environment_shape_id=visible_version.environment_shape_id,
+                environment_shape=(
+                    visible_version.environment_shape.environment_shape
+                    if visible_version.environment_shape is not None
+                    else None
+                ),
+                release_ready=visible_version.release_ready,
+                parent_version_id=visible_version.parent_version_id,
+                copied_from_version_id=visible_version.copied_from_version_id,
+                name=visible_version.name,
+                description=visible_version.description,
+                steps=visible_version.steps,
+                expected_result=visible_version.expected_result,
+                created_at=visible_version.created_at,
+                statuses=possible_statuses,
             )
             if visible_version is not None
             else None
@@ -399,11 +311,53 @@ class ExecutionService:
         self,
         request: ExecutionAttachmentUploadServiceRequest,
     ) -> ExecutionAttachmentResponse:
-        execution, run = self.lock_execution_for_write(
-            request.execution_id,
-            request.user_id,
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
+            user_id=request.user_id,
+            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
-        revision = self.latest_revision(execution.id)
+        run_id = (
+            self.db.query(Executions.run_id)
+            .filter(Executions.id == request.execution_id)
+            .scalar()
+        )
+        if run_id is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        run = (
+            self.db.query(Runs)
+            .filter(
+                Runs.id == run_id,
+                Runs.project_id.in_(accessible_project_ids),
+            )
+            .with_for_update()
+            .first()
+        )
+        if run is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        execution = (
+            self.db.query(Executions)
+            .filter(
+                Executions.id == request.execution_id,
+                Executions.run_id == run.id,
+            )
+            .with_for_update()
+            .first()
+        )
+        if execution is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        revision = (
+            self.db.query(ExecutionRevisions)
+            .filter(ExecutionRevisions.execution_id == execution.id)
+            .order_by(ExecutionRevisions.revision_number.desc())
+            .first()
+        )
+        if revision is None:
+            raise RuntimeError(f"Execution {execution.id} has no initial revision.")
         if revision.started_at is None:
             raise ValueError("Execution must be started before attaching a file.")
         if run.done_at is not None:
@@ -614,13 +568,46 @@ class ExecutionService:
         for execution, _ in selected_rows:
             revision = latest_revisions[execution.id]
             if revision.assigned_to != request.assigned_to:
-                revision = self.add_revision(
-                    execution,
-                    actor_id=request.user_id,
-                    action="assigned",
-                    current=revision,
-                    assigned_to=request.assigned_to,
+                state_fields = (
+                    "assigned_to",
+                    "started_at",
+                    "started_by",
+                    "completed_at",
+                    "completed_by",
+                    "status_id",
+                    "actual_result",
+                    "environment",
+                    "valid",
                 )
+                state: dict[str, Any] = {}
+                for field in state_fields:
+                    if field == "assigned_to":
+                        state[field] = deepcopy(request.assigned_to)
+                    else:
+                        state[field] = deepcopy(getattr(revision, field))
+                revision_number = (
+                    self.db.query(
+                        func.coalesce(
+                            func.max(ExecutionRevisions.revision_number),
+                            0,
+                        )
+                    )
+                    .filter(ExecutionRevisions.execution_id == execution.id)
+                    .scalar()
+                    + 1
+                )
+                execution.timeline_sequence += 1
+                revision = ExecutionRevisions(
+                    execution_id=execution.id,
+                    revision_number=revision_number,
+                    timeline_sequence=execution.timeline_sequence,
+                    action="assigned",
+                    created_at=datetime.now(timezone.utc),
+                    created_by=request.user_id,
+                    **state,
+                )
+                self.db.add(revision)
+                self.db.flush()
             responses.append(
                 ExecutionAssignmentResponse(
                     id=execution.id,
@@ -641,11 +628,53 @@ class ExecutionService:
         self,
         request: ExecutionInvalidateServiceRequest,
     ) -> ExecutionInvalidateResponse:
-        execution, run = self.lock_execution_for_write(
-            request.execution_id,
-            request.user_id,
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
+            user_id=request.user_id,
+            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
-        current = self.latest_revision(execution.id)
+        run_id = (
+            self.db.query(Executions.run_id)
+            .filter(Executions.id == request.execution_id)
+            .scalar()
+        )
+        if run_id is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        run = (
+            self.db.query(Runs)
+            .filter(
+                Runs.id == run_id,
+                Runs.project_id.in_(accessible_project_ids),
+            )
+            .with_for_update()
+            .first()
+        )
+        if run is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        execution = (
+            self.db.query(Executions)
+            .filter(
+                Executions.id == request.execution_id,
+                Executions.run_id == run.id,
+            )
+            .with_for_update()
+            .first()
+        )
+        if execution is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        current = (
+            self.db.query(ExecutionRevisions)
+            .filter(ExecutionRevisions.execution_id == execution.id)
+            .order_by(ExecutionRevisions.revision_number.desc())
+            .first()
+        )
+        if current is None:
+            raise RuntimeError(f"Execution {execution.id} has no initial revision.")
         if run.started_at is None or current.started_at is None:
             raise ValueError(
                 "Only a started execution in a started run can be invalidated."
@@ -675,19 +704,76 @@ class ExecutionService:
         try:
             self.db.add(replacement)
             self.db.flush()
-            self.add_revision(
-                execution,
-                actor_id=request.user_id,
+            state_fields = (
+                "assigned_to",
+                "started_at",
+                "started_by",
+                "completed_at",
+                "completed_by",
+                "status_id",
+                "actual_result",
+                "environment",
+                "valid",
+            )
+            state: dict[str, Any] = {}
+            for field in state_fields:
+                if field == "valid":
+                    state[field] = False
+                else:
+                    state[field] = deepcopy(getattr(current, field))
+            revision_number = (
+                self.db.query(
+                    func.coalesce(
+                        func.max(ExecutionRevisions.revision_number),
+                        0,
+                    )
+                )
+                .filter(ExecutionRevisions.execution_id == execution.id)
+                .scalar()
+                + 1
+            )
+            execution.timeline_sequence += 1
+            invalidated_revision = ExecutionRevisions(
+                execution_id=execution.id,
+                revision_number=revision_number,
+                timeline_sequence=execution.timeline_sequence,
                 action="invalidated",
-                current=current,
-                valid=False,
+                created_at=datetime.now(timezone.utc),
+                created_by=request.user_id,
+                **state,
             )
-            self.add_revision(
-                replacement,
-                actor_id=request.user_id,
+            self.db.add(invalidated_revision)
+            self.db.flush()
+
+            state = {}
+            for field in state_fields:
+                if field == "environment":
+                    state[field] = deepcopy(current.environment)
+                else:
+                    state[field] = None if field != "valid" else True
+            revision_number = (
+                self.db.query(
+                    func.coalesce(
+                        func.max(ExecutionRevisions.revision_number),
+                        0,
+                    )
+                )
+                .filter(ExecutionRevisions.execution_id == replacement.id)
+                .scalar()
+                + 1
+            )
+            replacement.timeline_sequence += 1
+            created_revision = ExecutionRevisions(
+                execution_id=replacement.id,
+                revision_number=revision_number,
+                timeline_sequence=replacement.timeline_sequence,
                 action="created",
-                environment=deepcopy(current.environment),
+                created_at=datetime.now(timezone.utc),
+                created_by=request.user_id,
+                **state,
             )
+            self.db.add(created_revision)
+            self.db.flush()
             self.db.add(
                 ExecutionRelationships(
                     execution_id=execution.id,
@@ -748,11 +834,53 @@ class ExecutionService:
         self,
         request: ExecutionStartServiceRequest,
     ) -> ExecutionStartResponse:
-        execution, run = self.lock_execution_for_write(
-            request.execution_id,
-            request.user_id,
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
+            user_id=request.user_id,
+            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
-        current = self.latest_revision(execution.id)
+        run_id = (
+            self.db.query(Executions.run_id)
+            .filter(Executions.id == request.execution_id)
+            .scalar()
+        )
+        if run_id is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        run = (
+            self.db.query(Runs)
+            .filter(
+                Runs.id == run_id,
+                Runs.project_id.in_(accessible_project_ids),
+            )
+            .with_for_update()
+            .first()
+        )
+        if run is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        execution = (
+            self.db.query(Executions)
+            .filter(
+                Executions.id == request.execution_id,
+                Executions.run_id == run.id,
+            )
+            .with_for_update()
+            .first()
+        )
+        if execution is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        current = (
+            self.db.query(ExecutionRevisions)
+            .filter(ExecutionRevisions.execution_id == execution.id)
+            .order_by(ExecutionRevisions.revision_number.desc())
+            .first()
+        )
+        if current is None:
+            raise RuntimeError(f"Execution {execution.id} has no initial revision.")
         if run.started_at is None:
             raise ValueError("Run must be started before an execution.")
         if run.done_at is not None:
@@ -769,14 +897,48 @@ class ExecutionService:
             )
 
         started_at = datetime.now(timezone.utc)
-        revision = self.add_revision(
-            execution,
-            actor_id=request.user_id,
-            action="started",
-            current=current,
-            started_at=started_at,
-            started_by=request.user_id,
+        state_fields = (
+            "assigned_to",
+            "started_at",
+            "started_by",
+            "completed_at",
+            "completed_by",
+            "status_id",
+            "actual_result",
+            "environment",
+            "valid",
         )
+        state: dict[str, Any] = {}
+        for field in state_fields:
+            if field == "started_at":
+                state[field] = deepcopy(started_at)
+            elif field == "started_by":
+                state[field] = deepcopy(request.user_id)
+            else:
+                state[field] = deepcopy(getattr(current, field))
+        revision_number = (
+            self.db.query(
+                func.coalesce(
+                    func.max(ExecutionRevisions.revision_number),
+                    0,
+                )
+            )
+            .filter(ExecutionRevisions.execution_id == execution.id)
+            .scalar()
+            + 1
+        )
+        execution.timeline_sequence += 1
+        revision = ExecutionRevisions(
+            execution_id=execution.id,
+            revision_number=revision_number,
+            timeline_sequence=execution.timeline_sequence,
+            action="started",
+            created_at=datetime.now(timezone.utc),
+            created_by=request.user_id,
+            **state,
+        )
+        self.db.add(revision)
+        self.db.flush()
         response = ExecutionStartResponse(
             id=execution.id,
             started_at=started_at,
@@ -797,11 +959,53 @@ class ExecutionService:
         self,
         request: ExecutionUpdateServiceRequest,
     ) -> ExecutionUpdateResponse:
-        execution, run = self.lock_execution_for_write(
-            request.execution_id,
-            request.user_id,
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
+            user_id=request.user_id,
+            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
-        current = self.latest_revision(execution.id)
+        run_id = (
+            self.db.query(Executions.run_id)
+            .filter(Executions.id == request.execution_id)
+            .scalar()
+        )
+        if run_id is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        run = (
+            self.db.query(Runs)
+            .filter(
+                Runs.id == run_id,
+                Runs.project_id.in_(accessible_project_ids),
+            )
+            .with_for_update()
+            .first()
+        )
+        if run is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        execution = (
+            self.db.query(Executions)
+            .filter(
+                Executions.id == request.execution_id,
+                Executions.run_id == run.id,
+            )
+            .with_for_update()
+            .first()
+        )
+        if execution is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        current = (
+            self.db.query(ExecutionRevisions)
+            .filter(ExecutionRevisions.execution_id == execution.id)
+            .order_by(ExecutionRevisions.revision_number.desc())
+            .first()
+        )
+        if current is None:
+            raise RuntimeError(f"Execution {execution.id} has no initial revision.")
         if run.started_at is None:
             raise ValueError("Run must be started before execution work.")
         if run.done_at is not None:
@@ -899,7 +1103,28 @@ class ExecutionService:
 
             updated_environment = deepcopy(current.environment)
             updated_environment.update(request.environment)
-            self.validate_environment(version, updated_environment)
+            shape = version.environment_shape
+            if shape is None:
+                if version.environment_shape_id is not None:
+                    raise RuntimeError(
+                        "Environment shape is missing for test-case version "
+                        f"{version.id}."
+                    )
+                if updated_environment is not None:
+                    raise ValueError(
+                        "Test-case version "
+                        f"{version.id} does not accept environment data."
+                    )
+            else:
+                try:
+                    Draft202012Validator(shape.environment_shape).validate(
+                        updated_environment
+                    )
+                except JsonSchemaValidationError as exc:
+                    raise ValueError(
+                        "Invalid environment data for test-case version "
+                        f"{version.id}: {exc.message}"
+                    ) from exc
             if updated_environment != current.environment:
                 changes["environment"] = updated_environment
 
@@ -912,13 +1137,46 @@ class ExecutionService:
 
         revision = current
         if changes:
-            revision = self.add_revision(
-                execution,
-                actor_id=request.user_id,
-                action="updated",
-                current=current,
-                **changes,
+            state_fields = (
+                "assigned_to",
+                "started_at",
+                "started_by",
+                "completed_at",
+                "completed_by",
+                "status_id",
+                "actual_result",
+                "environment",
+                "valid",
             )
+            state: dict[str, Any] = {}
+            for field in state_fields:
+                if field in changes:
+                    state[field] = deepcopy(changes[field])
+                else:
+                    state[field] = deepcopy(getattr(current, field))
+            revision_number = (
+                self.db.query(
+                    func.coalesce(
+                        func.max(ExecutionRevisions.revision_number),
+                        0,
+                    )
+                )
+                .filter(ExecutionRevisions.execution_id == execution.id)
+                .scalar()
+                + 1
+            )
+            execution.timeline_sequence += 1
+            revision = ExecutionRevisions(
+                execution_id=execution.id,
+                revision_number=revision_number,
+                timeline_sequence=execution.timeline_sequence,
+                action="updated",
+                created_at=datetime.now(timezone.utc),
+                created_by=request.user_id,
+                **state,
+            )
+            self.db.add(revision)
+            self.db.flush()
         response = ExecutionUpdateResponse(
             id=execution.id,
             status_id=revision.status_id,
@@ -941,11 +1199,53 @@ class ExecutionService:
         self,
         request: ExecutionCompleteServiceRequest,
     ) -> ExecutionCompleteResponse:
-        execution, run = self.lock_execution_for_write(
-            request.execution_id,
-            request.user_id,
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
+            user_id=request.user_id,
+            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
-        current = self.latest_revision(execution.id)
+        run_id = (
+            self.db.query(Executions.run_id)
+            .filter(Executions.id == request.execution_id)
+            .scalar()
+        )
+        if run_id is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        run = (
+            self.db.query(Runs)
+            .filter(
+                Runs.id == run_id,
+                Runs.project_id.in_(accessible_project_ids),
+            )
+            .with_for_update()
+            .first()
+        )
+        if run is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        execution = (
+            self.db.query(Executions)
+            .filter(
+                Executions.id == request.execution_id,
+                Executions.run_id == run.id,
+            )
+            .with_for_update()
+            .first()
+        )
+        if execution is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        current = (
+            self.db.query(ExecutionRevisions)
+            .filter(ExecutionRevisions.execution_id == execution.id)
+            .order_by(ExecutionRevisions.revision_number.desc())
+            .first()
+        )
+        if current is None:
+            raise RuntimeError(f"Execution {execution.id} has no initial revision.")
         if run.started_at is None or current.started_at is None:
             raise ValueError(
                 "Only a started execution in a started run can be completed."
@@ -958,14 +1258,48 @@ class ExecutionService:
             raise ValueError("An invalid execution cannot be completed.")
 
         completed_at = datetime.now(timezone.utc)
-        revision = self.add_revision(
-            execution,
-            actor_id=request.user_id,
-            action="completed",
-            current=current,
-            completed_at=completed_at,
-            completed_by=request.user_id,
+        state_fields = (
+            "assigned_to",
+            "started_at",
+            "started_by",
+            "completed_at",
+            "completed_by",
+            "status_id",
+            "actual_result",
+            "environment",
+            "valid",
         )
+        state: dict[str, Any] = {}
+        for field in state_fields:
+            if field == "completed_at":
+                state[field] = deepcopy(completed_at)
+            elif field == "completed_by":
+                state[field] = deepcopy(request.user_id)
+            else:
+                state[field] = deepcopy(getattr(current, field))
+        revision_number = (
+            self.db.query(
+                func.coalesce(
+                    func.max(ExecutionRevisions.revision_number),
+                    0,
+                )
+            )
+            .filter(ExecutionRevisions.execution_id == execution.id)
+            .scalar()
+            + 1
+        )
+        execution.timeline_sequence += 1
+        revision = ExecutionRevisions(
+            execution_id=execution.id,
+            revision_number=revision_number,
+            timeline_sequence=execution.timeline_sequence,
+            action="completed",
+            created_at=datetime.now(timezone.utc),
+            created_by=request.user_id,
+            **state,
+        )
+        self.db.add(revision)
+        self.db.flush()
         response = ExecutionCompleteResponse(
             id=execution.id,
             assigned_to=revision.assigned_to,
@@ -1136,60 +1470,3 @@ class ExecutionService:
             )
             for revision, actor in rows
         ]
-
-    @staticmethod
-    def version_response_with_statuses(
-        version: TestCaseVersions,
-        statuses: list[StatusResponse],
-    ) -> RunTestCaseVersionResponse:
-        return RunTestCaseVersionResponse(
-            id=version.id,
-            test_case_id=version.test_case_id,
-            created_by=version.created_by,
-            category_id=version.test_case.category_id,
-            category_name=version.test_case.category.name,
-            test_suite_name=version.test_case.category.test_suite.name,
-            status_set_id=version.status_set_id,
-            environment_shape_id=version.environment_shape_id,
-            environment_shape=(
-                version.environment_shape.environment_shape
-                if version.environment_shape is not None
-                else None
-            ),
-            release_ready=version.release_ready,
-            parent_version_id=version.parent_version_id,
-            copied_from_version_id=version.copied_from_version_id,
-            name=version.name,
-            description=version.description,
-            steps=version.steps,
-            expected_result=version.expected_result,
-            created_at=version.created_at,
-            statuses=statuses,
-        )
-
-    @staticmethod
-    def validate_environment(
-        version: TestCaseVersions,
-        environment: dict[str, Any] | None,
-    ) -> None:
-        shape = version.environment_shape
-        if shape is None:
-            if version.environment_shape_id is not None:
-                raise RuntimeError(
-                    "Environment shape is missing for test-case version "
-                    f"{version.id}."
-                )
-            if environment is not None:
-                raise ValueError(
-                    "Test-case version "
-                    f"{version.id} does not accept environment data."
-                )
-            return
-
-        try:
-            Draft202012Validator(shape.environment_shape).validate(environment)
-        except JsonSchemaValidationError as exc:
-            raise ValueError(
-                "Invalid environment data for test-case version "
-                f"{version.id}: {exc.message}"
-            ) from exc

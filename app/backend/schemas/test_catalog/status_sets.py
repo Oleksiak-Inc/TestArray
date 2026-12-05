@@ -2,7 +2,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.backend.schemas.common import BaseSchema
+from app.backend.schemas.common import BaseSchema, PaginationQueryParams
 from app.backend.schemas.test_catalog.statuses import (
     StatusCreateRequest,
     StatusResponse,
@@ -28,6 +28,14 @@ class StatusSetCreateRequest(BaseModel):
 class StatusSetFilterParams(BaseSchema):
     id: int | None = None
     name: str | None = None
+
+
+class StatusSetQueryRequest(PaginationQueryParams):
+    queries: list[StatusSetFilterParams]
+
+
+class StatusSetQueryServiceRequest(StatusSetQueryRequest):
+    pass
 
 
 class StatusSetResponse(BaseSchema):

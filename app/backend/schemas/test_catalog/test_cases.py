@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict
 
+from app.backend.schemas.common import PaginationQueryParams
 from app.backend.schemas.test_catalog.test_case_versions import (
     TestCaseVersionCreateRequest,
     TestCaseVersionResponse,
@@ -51,6 +52,14 @@ class TestCaseQueryResponse(BaseModel):
     status_set_name: str
     tip_version: TestCaseVersionResponse
     versions: list[TestCaseVersionResponse]
+
+
+class TestCaseQueryRequest(PaginationQueryParams):
+    queries: list[TestCaseQueryFilterParams]
+
+
+class TestCaseQueryServiceRequest(TestCaseQueryRequest):
+    user_id: int
 
 
 class TestCaseCategoryUpdateRequest(BaseModel):

@@ -4,8 +4,9 @@ from sqlalchemy.orm import Session
 
 from app.backend.library.permissions_library import ProjectPermission
 from app.backend.schemas.test_catalog.categories import (
-    CategoryCreateRequest,
-    CategoryFilterParams,
+    CategoryCreateManyServiceRequest,
+    CategoryDeleteServiceRequest,
+    CategoryQueryServiceRequest,
     CategoryResponse,
 )
 from app.backend.services.utils.project_permissions import ProjectPermissionQueries
@@ -26,10 +27,9 @@ class CategoryService:
 
     def create_many(
         self,
-        requests: list[CategoryCreateRequest],
-        *,
-        user_id: int,
+        request: CategoryCreateManyServiceRequest,
     ) -> list[CategoryResponse]:
+        requests = request.requests
         if not requests:
             raise ValueError("At least one category is required.")
         suite_ids = {request.test_suite_id for request in requests}
@@ -40,9 +40,9 @@ class CategoryService:
             self.db,
             self.project_permission_queries,
             suite_ids.pop(),
-            user_id,
+            request.user_id,
         )
-        require_suite_write(suite, user_id, self.project_permission_queries)
+        require_suite_write(suite, request.user_id, self.project_permission_queries)
         names = [request.name.strip() for request in requests]
         if any(not name for name in names):
             raise ValueError("Category names cannot be empty.")
@@ -103,39 +103,36 @@ class CategoryService:
 
     def query(
         self,
-        queries: list[CategoryFilterParams],
-        *,
-        user_id: int,
-        offset: int = 0,
-        limit: int = 50,
+        request: CategoryQueryServiceRequest,
     ) -> list[CategoryResponse]:
+        queries = request.queries
         if not queries:
             return []
 
         alternatives = []
-        for request in queries:
+        for filter_request in queries:
             conditions = []
-            if request.id is not None:
-                conditions.append(Categories.id == request.id)
-            if request.test_suite_id is not None:
-                conditions.append(Categories.test_suite_id == request.test_suite_id)
-            if request.test_suite_name is not None:
-                conditions.append(TestSuites.name == request.test_suite_name)
-            if request.name is not None:
-                conditions.append(Categories.name == request.name)
+            if filter_request.id is not None:
+                conditions.append(Categories.id == filter_request.id)
+            if filter_request.test_suite_id is not None:
+                conditions.append(Categories.test_suite_id == filter_request.test_suite_id)
+            if filter_request.test_suite_name is not None:
+                conditions.append(TestSuites.name == filter_request.test_suite_name)
+            if filter_request.name is not None:
+                conditions.append(Categories.name == filter_request.name)
             alternatives.append(and_(*conditions) if conditions else true())
 
         rows = (
             visible_categories_query(
                 self.db,
                 self.project_permission_queries,
-                user_id,
+                request.user_id,
             )
             .filter(or_(*alternatives))
             .with_entities(Categories, TestSuites.name)
             .order_by(Categories.id)
-            .offset(offset)
-            .limit(limit)
+            .offset(request.offset)
+            .limit(request.limit)
             .all()
         )
         return [
@@ -148,12 +145,16 @@ class CategoryService:
             for category, suite_name in rows
         ]
 
-    def delete(self, category_id: int, *, user_id: int) -> CategoryResponse:
+    def delete(
+        self,
+        request: CategoryDeleteServiceRequest,
+    ) -> CategoryResponse:
+        category_id = request.category_id
         category_id_query = (
             visible_categories_query(
                 self.db,
                 self.project_permission_queries,
-                user_id,
+                request.user_id,
             )
             .filter(Categories.id == category_id)
         )
@@ -171,9 +172,9 @@ class CategoryService:
             self.db,
             self.project_permission_queries,
             category.test_suite_id,
-            user_id,
+            request.user_id,
         )
-        require_suite_write(suite, user_id, self.project_permission_queries)
+        require_suite_write(suite, request.user_id, self.project_permission_queries)
         if (
             self.db.query(TestCases.id)
             .filter(TestCases.category_id == category.id)

@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.database.model.projects.project_roles import ProjectRoles
 from app.backend.schemas.projects.project_roles import (
-    ProjectRoleFilterParams,
+    ProjectRoleQueryServiceRequest,
     ProjectRoleResponse,
 )
 
@@ -15,19 +15,17 @@ class ProjectRoleService:
 
     def query(
         self,
-        queries: list[ProjectRoleFilterParams],
-        *,
-        offset: int = 0,
-        limit: int = 50,
+        request: ProjectRoleQueryServiceRequest,
     ) -> list[ProjectRoleResponse]:
+        queries = request.queries
         if not queries:
             return []
 
         alternatives = []
-        for request in queries:
+        for filter_request in queries:
             conditions = [
                 getattr(ProjectRoles, field) == value
-                for field, value in request.model_dump(
+                for field, value in filter_request.model_dump(
                     exclude_none=True
                 ).items()
             ]
@@ -37,8 +35,8 @@ class ProjectRoleService:
             self.db.query(ProjectRoles)
             .filter(or_(*alternatives))
             .order_by(ProjectRoles.id)
-            .offset(offset)
-            .limit(limit)
+            .offset(request.offset)
+            .limit(request.limit)
             .all()
         )
         return [

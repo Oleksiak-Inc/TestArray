@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.backend.api.v1.identity.platform_authorization import has_permission
@@ -14,7 +14,8 @@ from app.backend.schemas.test_catalog.statuses import (
 )
 from app.backend.schemas.test_catalog.status_sets import (
     StatusSetCreateRequest,
-    StatusSetFilterParams,
+    StatusSetQueryRequest,
+    StatusSetQueryServiceRequest,
     StatusSetResponse,
 )
 from app.backend.services.test_catalog.statuses import StatusesService
@@ -32,15 +33,13 @@ router = APIRouter(tags=["status set"])
     ],
 )
 def query_status_sets(
-    queries: list[StatusSetFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: StatusSetQueryRequest,
     db: Session = Depends(get_db),
 ) -> list[StatusSetResponse]:
     return StatusesService(db).query(
-        queries,
-        offset=offset,
-        limit=limit,
+        StatusSetQueryServiceRequest(
+            **request.model_dump(),
+        )
     )
 
 
@@ -78,4 +77,3 @@ def populate_status_set(
         return StatusesService(db).populate(status_data)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-

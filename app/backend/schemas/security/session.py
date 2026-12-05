@@ -19,3 +19,12 @@ class LoginResponse(BaseModel):
 class SessionValidationResponse(BaseModel):
     user_id: int | None = None
     valid: bool
+
+
+class SessionValidationResult(BaseModel):
+    response: SessionValidationResponse
+    session_id: int | None
+
+
+class SessionRevokeResult(BaseModel):
+    session: SessionResponse | None

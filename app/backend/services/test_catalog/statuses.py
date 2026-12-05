@@ -7,7 +7,7 @@ from app.backend.schemas.test_catalog.statuses import (
 )
 from app.backend.schemas.test_catalog.status_sets import (
     StatusSetCreateRequest,
-    StatusSetFilterParams,
+    StatusSetQueryServiceRequest,
     StatusSetResponse,
 )
 from app.database.model.test_catalog.statuses import Statuses
@@ -27,19 +27,17 @@ class StatusesService:
 
     def query(
         self,
-        queries: list[StatusSetFilterParams],
-        *,
-        offset: int = 0,
-        limit: int = 50,
+        request: StatusSetQueryServiceRequest,
     ) -> list[StatusSetResponse]:
+        queries = request.queries
         if not queries:
             return []
 
         alternatives = []
-        for request in queries:
+        for filter_request in queries:
             conditions = [
                 getattr(StatusSets, field) == value
-                for field, value in request.model_dump(
+                for field, value in filter_request.model_dump(
                     exclude_none=True
                 ).items()
             ]
@@ -50,8 +48,8 @@ class StatusesService:
             .options(selectinload(StatusSets.statuses))
             .filter(or_(*alternatives))
             .order_by(StatusSets.id)
-            .offset(offset)
-            .limit(limit)
+            .offset(request.offset)
+            .limit(request.limit)
             .all()
         )
         return [

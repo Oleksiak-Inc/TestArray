@@ -2,10 +2,11 @@ from sqlalchemy import and_, or_, true, tuple_
 from sqlalchemy.orm import Session
 
 from app.backend.schemas.identity.user_group_members import (
-    GroupMemberActionRequest,
-    GroupMemberFilterParams,
+    GroupMemberActionsServiceRequest,
     GroupMemberJoinResponse,
+    GroupMemberQueryServiceRequest,
     GroupMemberResponse,
+    GroupMembershipReplacementServiceRequest,
 )
 from app.backend.services.identity.platform_admin_audit import (
     record_platform_admin_audit,
@@ -19,54 +20,11 @@ class UserGroupMembersService:
     def __init__(self, db: Session):
         self.db = db
 
-    def _group_snapshots(
-        self,
-        user_ids: set[int],
-    ) -> dict[int, list[dict[str, int | str]]]:
-        snapshots: dict[int, list[dict[str, int | str]]] = {
-            user_id: [] for user_id in user_ids
-        }
-        if not user_ids:
-            return snapshots
-
-        rows = (
-            self.db.query(GroupsMembers.user_id, UserGroups.id, UserGroups.name)
-            .join(UserGroups, UserGroups.id == GroupsMembers.group_id)
-            .filter(GroupsMembers.user_id.in_(user_ids))
-            .order_by(GroupsMembers.user_id, UserGroups.name, UserGroups.id)
-            .all()
-        )
-        for user_id, group_id, group_name in rows:
-            snapshots[user_id].append({"id": group_id, "name": group_name})
-        return snapshots
-
-    def _record_group_changes(
-        self,
-        *,
-        actor_user_id: int,
-        before: dict[int, list[dict[str, int | str]]],
-        after: dict[int, list[dict[str, int | str]]],
-    ) -> None:
-        for user_id, previous_groups in before.items():
-            current_groups = after[user_id]
-            if previous_groups == current_groups:
-                continue
-            record_platform_admin_audit(
-                self.db,
-                action="group_memberships_changed",
-                actor_user_id=actor_user_id,
-                target_user_id=user_id,
-                before_state={"groups": previous_groups},
-                after_state={"groups": current_groups},
-            )
-
     def query(
         self,
-        queries: list[GroupMemberFilterParams],
-        *,
-        offset: int = 0,
-        limit: int = 50,
+        request: GroupMemberQueryServiceRequest,
     ) -> list[GroupMemberJoinResponse]:
+        queries = request.queries
         if not queries:
             return []
 
@@ -83,8 +41,8 @@ class UserGroupMembersService:
             .join(UserGroups, GroupsMembers.group_id == UserGroups.id)
         )
         alternatives = []
-        for request in queries:
-            filters = request.model_dump(exclude_none=True)
+        for filter_request in queries:
+            filters = filter_request.model_dump(exclude_none=True)
             conditions = []
             if filters.get("user_id") is not None:
                 conditions.append(
@@ -101,8 +59,8 @@ class UserGroupMembersService:
         group_members = (
             query.filter(or_(*alternatives))
             .order_by(GroupsMembers.user_id, GroupsMembers.group_id)
-            .offset(offset)
-            .limit(limit)
+            .offset(request.offset)
+            .limit(request.limit)
             .all()
         )
         return [
@@ -119,10 +77,9 @@ class UserGroupMembersService:
 
     def assign(
         self,
-        actions: list[GroupMemberActionRequest],
-        *,
-        actor_user_id: int,
+        request: GroupMemberActionsServiceRequest,
     ) -> list[GroupMemberResponse]:
+        actions = request.actions
         if not actions:
             return []
 
@@ -153,7 +110,16 @@ class UserGroupMembersService:
             (action.user_id, action.group_id)
             for action in actions
         }
-        before = self._group_snapshots(user_ids)
+        before = {user_id: [] for user_id in user_ids}
+        before_rows = (
+            self.db.query(GroupsMembers.user_id, UserGroups.id, UserGroups.name)
+            .join(UserGroups, UserGroups.id == GroupsMembers.group_id)
+            .filter(GroupsMembers.user_id.in_(user_ids))
+            .order_by(GroupsMembers.user_id, UserGroups.name, UserGroups.id)
+            .all()
+        )
+        for user_id, group_id, group_name in before_rows:
+            before[user_id].append({"id": group_id, "name": group_name})
         existing_pairs = set(
             self.db.query(
                 GroupsMembers.user_id,
@@ -187,20 +153,36 @@ class UserGroupMembersService:
                 )
             )
         self.db.flush()
-        self._record_group_changes(
-            actor_user_id=actor_user_id,
-            before=before,
-            after=self._group_snapshots(user_ids),
+        after = {user_id: [] for user_id in user_ids}
+        after_rows = (
+            self.db.query(GroupsMembers.user_id, UserGroups.id, UserGroups.name)
+            .join(UserGroups, UserGroups.id == GroupsMembers.group_id)
+            .filter(GroupsMembers.user_id.in_(user_ids))
+            .order_by(GroupsMembers.user_id, UserGroups.name, UserGroups.id)
+            .all()
         )
+        for user_id, group_id, group_name in after_rows:
+            after[user_id].append({"id": group_id, "name": group_name})
+        for user_id, previous_groups in before.items():
+            current_groups = after[user_id]
+            if previous_groups == current_groups:
+                continue
+            record_platform_admin_audit(
+                self.db,
+                action="group_memberships_changed",
+                actor_user_id=request.actor_user_id,
+                target_user_id=user_id,
+                before_state={"groups": previous_groups},
+                after_state={"groups": current_groups},
+            )
         self.db.commit()
         return assigned_groups
 
     def remove(
         self,
-        actions: list[GroupMemberActionRequest],
-        *,
-        actor_user_id: int,
+        request: GroupMemberActionsServiceRequest,
     ) -> list[GroupMemberResponse]:
+        actions = request.actions
         if not actions:
             return []
 
@@ -235,7 +217,16 @@ class UserGroupMembersService:
             if (assignment.user_id, assignment.group_id) in requested_pair_set
         }
 
-        before = self._group_snapshots(user_ids)
+        before = {user_id: [] for user_id in user_ids}
+        before_rows = (
+            self.db.query(GroupsMembers.user_id, UserGroups.id, UserGroups.name)
+            .join(UserGroups, UserGroups.id == GroupsMembers.group_id)
+            .filter(GroupsMembers.user_id.in_(user_ids))
+            .order_by(GroupsMembers.user_id, UserGroups.name, UserGroups.id)
+            .all()
+        )
+        for user_id, group_id, group_name in before_rows:
+            before[user_id].append({"id": group_id, "name": group_name})
         removed_groups = []
         for user_id, group_id in requested_pairs:
             assignment = assignments_by_pair.get((user_id, group_id))
@@ -246,21 +237,37 @@ class UserGroupMembersService:
                 GroupMemberResponse(user_id=user_id, group_id=group_id)
             )
         self.db.flush()
-        self._record_group_changes(
-            actor_user_id=actor_user_id,
-            before=before,
-            after=self._group_snapshots(user_ids),
+        after = {user_id: [] for user_id in user_ids}
+        after_rows = (
+            self.db.query(GroupsMembers.user_id, UserGroups.id, UserGroups.name)
+            .join(UserGroups, UserGroups.id == GroupsMembers.group_id)
+            .filter(GroupsMembers.user_id.in_(user_ids))
+            .order_by(GroupsMembers.user_id, UserGroups.name, UserGroups.id)
+            .all()
         )
+        for user_id, group_id, group_name in after_rows:
+            after[user_id].append({"id": group_id, "name": group_name})
+        for user_id, previous_groups in before.items():
+            current_groups = after[user_id]
+            if previous_groups == current_groups:
+                continue
+            record_platform_admin_audit(
+                self.db,
+                action="group_memberships_changed",
+                actor_user_id=request.actor_user_id,
+                target_user_id=user_id,
+                before_state={"groups": previous_groups},
+                after_state={"groups": current_groups},
+            )
         self.db.commit()
         return removed_groups
 
     def replace_user_groups(
         self,
-        user_id: int,
-        group_ids: list[int],
-        *,
-        actor_user_id: int,
+        request: GroupMembershipReplacementServiceRequest,
     ) -> list[GroupMemberResponse]:
+        user_id = request.user_id
+        group_ids = request.group_ids
         user = (
             self.db.query(Users)
             .filter(Users.id == user_id)
@@ -282,7 +289,16 @@ class UserGroupMembersService:
         if requested_group_ids - found_group_ids:
             raise ValueError("One or more user groups were not found.")
 
-        before = self._group_snapshots({user_id})
+        before = {user_id: []}
+        before_rows = (
+            self.db.query(GroupsMembers.user_id, UserGroups.id, UserGroups.name)
+            .join(UserGroups, UserGroups.id == GroupsMembers.group_id)
+            .filter(GroupsMembers.user_id == user_id)
+            .order_by(GroupsMembers.user_id, UserGroups.name, UserGroups.id)
+            .all()
+        )
+        for snapshot_user_id, group_id, group_name in before_rows:
+            before[snapshot_user_id].append({"id": group_id, "name": group_name})
         current_group_ids = {
             group_id
             for (group_id,) in self.db.query(GroupsMembers.group_id)
@@ -304,11 +320,28 @@ class UserGroupMembersService:
             self.db.add(GroupsMembers(user_id=user_id, group_id=group_id))
 
         self.db.flush()
-        self._record_group_changes(
-            actor_user_id=actor_user_id,
-            before=before,
-            after=self._group_snapshots({user_id}),
+        after = {user_id: []}
+        after_rows = (
+            self.db.query(GroupsMembers.user_id, UserGroups.id, UserGroups.name)
+            .join(UserGroups, UserGroups.id == GroupsMembers.group_id)
+            .filter(GroupsMembers.user_id == user_id)
+            .order_by(GroupsMembers.user_id, UserGroups.name, UserGroups.id)
+            .all()
         )
+        for snapshot_user_id, group_id, group_name in after_rows:
+            after[snapshot_user_id].append({"id": group_id, "name": group_name})
+        for snapshot_user_id, previous_groups in before.items():
+            current_groups = after[snapshot_user_id]
+            if previous_groups == current_groups:
+                continue
+            record_platform_admin_audit(
+                self.db,
+                action="group_memberships_changed",
+                actor_user_id=request.actor_user_id,
+                target_user_id=snapshot_user_id,
+                before_state={"groups": previous_groups},
+                after_state={"groups": current_groups},
+            )
         self.db.commit()
         return [
             GroupMemberResponse(user_id=user_id, group_id=group_id)

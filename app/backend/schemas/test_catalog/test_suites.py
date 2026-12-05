@@ -3,6 +3,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.backend.schemas.common import PaginationQueryParams
 from app.backend.schemas.test_catalog.categories import CategoryResponse
 from app.backend.schemas.test_catalog.test_cases import (
     TestCaseQueryResponse,
@@ -43,6 +44,14 @@ class TestSuiteFilterParams(BaseModel):
     category_name: list[str] | None = None
     project_id: list[int] | None = None
     project_name: list[str] | None = None
+
+
+class TestSuiteQueryRequest(PaginationQueryParams):
+    queries: list[TestSuiteFilterParams]
+
+
+class TestSuiteQueryServiceRequest(TestSuiteQueryRequest):
+    user_id: int
 
 
 class TestSuiteSummaryResponse(BaseModel):

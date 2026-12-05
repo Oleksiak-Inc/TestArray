@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.backend.api.v1.identity.platform_authorization import has_permission
@@ -6,7 +6,7 @@ from app.backend.library.permissions_library import PlatformPermission
 from app.backend.schemas.test_catalog.environment_shapes import (
     EnvironmentShapeCreateRequest,
     EnvironmentShapeDeleteRequest,
-    EnvironmentShapeFilterParams,
+    EnvironmentShapeQueryRequest,
     EnvironmentShapeQueryServiceRequest,
     EnvironmentShapeResponse,
     EnvironmentShapeUpdateRequest,
@@ -28,16 +28,12 @@ router = APIRouter(tags=["environment shapes"])
     ],
 )
 def query_environment_shapes(
-    queries: list[EnvironmentShapeFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: EnvironmentShapeQueryRequest,
     db: Session = Depends(get_db),
 ) -> list[EnvironmentShapeResponse]:
     return EnvironmentShapesService(db).query(
         EnvironmentShapeQueryServiceRequest(
-            queries=queries,
-            offset=offset,
-            limit=limit,
+            **request.model_dump(),
         )
     )
 

@@ -4,8 +4,8 @@
 from app.backend.schemas.projects.projects import (
     ProjectUserResponse,
     ProjectCreateServiceRequest,
-    ProjectFilterParams,
-    ProjectUserFilterParams,
+    ProjectQueryServiceRequest,
+    ProjectUserQueryServiceRequest,
     ProjectResponse,
 )
 from app.backend.services.utils.project_permissions import ProjectPermissionQueries
@@ -25,26 +25,23 @@ class ProjectService:
 
     def query(
         self,
-        queries: list[ProjectFilterParams],
-        *,
-        user_id: int,
-        offset: int = 0,
-        limit: int = 50,
+        request: ProjectQueryServiceRequest,
     ) -> list[ProjectResponse]:
+        queries = request.queries
         if not queries:
             return []
 
         has_scoped_project_permission = Projects.id.in_(
             self.project_permission_queries.projects_with_permission(
-                user_id=user_id,
+                user_id=request.user_id,
                 permission=ProjectPermission.PROJECT_READ_SCOPED,
             )
         )
         alternatives = []
-        for request in queries:
+        for filter_request in queries:
             conditions = [
                 getattr(Projects, field) == value
-                for field, value in request.model_dump(
+                for field, value in filter_request.model_dump(
                     exclude_none=True
                 ).items()
             ]
@@ -55,8 +52,8 @@ class ProjectService:
             .options(joinedload(Projects.client))
             .filter(has_scoped_project_permission, or_(*alternatives))
             .order_by(Projects.id)
-            .offset(offset)
-            .limit(limit)
+            .offset(request.offset)
+            .limit(request.limit)
             .all()
         )
         return [
@@ -72,25 +69,22 @@ class ProjectService:
 
     def query_users(
         self,
-        queries: list[ProjectUserFilterParams],
-        *,
-        requester_id: int,
-        offset: int = 0,
-        limit: int = 50,
+        request: ProjectUserQueryServiceRequest,
     ) -> list[ProjectUserResponse]:
+        queries = request.queries
         if not queries:
             return []
 
         accessible_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=requester_id,
+            user_id=request.requester_id,
             permission=ProjectPermission.PROJECT_MEMBER_READ_SCOPED,
         )
         alternatives = []
-        for request in queries:
+        for filter_request in queries:
             conditions = []
-            if request.project_id is not None:
+            if filter_request.project_id is not None:
                 conditions.append(
-                    ProjectMembers.project_id.in_(request.project_id)
+                    ProjectMembers.project_id.in_(filter_request.project_id)
                 )
             alternatives.append(and_(*conditions) if conditions else true())
 
@@ -103,8 +97,8 @@ class ProjectService:
             )
             .distinct()
             .order_by(Users.id)
-            .offset(offset)
-            .limit(limit)
+            .offset(request.offset)
+            .limit(request.limit)
             .all()
         )
         return [

@@ -1,11 +1,12 @@
 from datetime import datetime, timezone
-from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
 from app.backend.schemas.security.session import (
+    SessionRevokeResult,
     SessionResponse,
     SessionSecret,
+    SessionValidationResult,
     SessionValidationResponse,
 )
 from app.database.model.security.sessions import Sessions
@@ -13,17 +14,11 @@ from app.database.model.identity.users import Users
 from app.utils.security.session_tokens import hash_secret
 
 
-@dataclass(frozen=True)
-class SessionValidationResult:
-    response: SessionValidationResponse
-    session_id: int | None
-
-
 class SessionService:
     def __init__(self, db: Session):
         self.db = db
 
-    def revoke(self, session_secret: SessionSecret) -> SessionResponse | None:
+    def revoke(self, session_secret: SessionSecret) -> SessionRevokeResult:
         session_hash = hash_secret(session_secret.session_secret)
         now = datetime.now(timezone.utc)
         session = (
@@ -35,18 +30,20 @@ class SessionService:
             .first()
         )
         if session is None:
-            return None
+            return SessionRevokeResult(session=None)
 
         session.ended_at = now
         self.db.commit()
         self.db.refresh(session)
-        return SessionResponse(
-            user_id=session.user_id,
-            created_at=session.created_at,
-            ended_at=session.ended_at,
-            expires_at=session.expires_at,
-            user_agent=session.user_agent,
-            ip_address=session.ip_address,
+        return SessionRevokeResult(
+            session=SessionResponse(
+                user_id=session.user_id,
+                created_at=session.created_at,
+                ended_at=session.ended_at,
+                expires_at=session.expires_at,
+                user_agent=session.user_agent,
+                ip_address=session.ip_address,
+            )
         )
 
     def validate(

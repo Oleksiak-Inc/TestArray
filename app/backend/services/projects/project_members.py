@@ -4,8 +4,8 @@ from sqlalchemy.orm import Session
 from app.backend.library.permissions_library import ProjectPermission
 from app.backend.schemas.projects.project_members import (
     ProjectMemberAssignmentServiceRequest,
-    ProjectMemberFilterParams,
     ProjectMemberJoinResponse,
+    ProjectMemberQueryServiceRequest,
     ProjectMemberResponse,
     ProjectMemberRolesUpdateServiceRequest,
 )
@@ -23,17 +23,14 @@ class ProjectMembersService:
 
     def query(
         self,
-        queries: list[ProjectMemberFilterParams],
-        *,
-        requester_id: int,
-        offset: int = 0,
-        limit: int = 50,
+        request: ProjectMemberQueryServiceRequest,
     ) -> list[ProjectMemberJoinResponse]:
+        queries = request.queries
         if not queries:
             return []
 
         allowed_projects = self.project_permission_queries.projects_with_permission(
-            user_id=requester_id,
+            user_id=request.requester_id,
             permission=ProjectPermission.PROJECT_MEMBER_READ_SCOPED,
         )
         query = (
@@ -53,10 +50,10 @@ class ProjectMembersService:
             .filter(ProjectMembers.project_id.in_(allowed_projects))
         )
         alternatives = []
-        for request in queries:
+        for filter_request in queries:
             conditions = [
                 getattr(ProjectMembers, field).in_(values)
-                for field, values in request.model_dump(
+                for field, values in filter_request.model_dump(
                     exclude_none=True
                 ).items()
             ]
@@ -69,8 +66,8 @@ class ProjectMembersService:
                 ProjectMembers.user_id,
                 ProjectMembers.role_id,
             )
-            .offset(offset)
-            .limit(limit)
+            .offset(request.offset)
+            .limit(request.limit)
             .all()
         )
         return [

@@ -1,6 +1,6 @@
 from pydantic import BaseModel, ConfigDict
 
-from app.backend.schemas.common import BaseSchema
+from app.backend.schemas.common import BaseSchema, PaginationQueryParams
 
 
 class ProjectMemberActionRequest(BaseModel):
@@ -34,6 +34,14 @@ class ProjectMemberFilterParams(BaseSchema):
     project_id: list[int] | None = None
     user_id: list[int] | None = None
     role_id: list[int] | None = None
+
+
+class ProjectMemberQueryRequest(PaginationQueryParams):
+    queries: list[ProjectMemberFilterParams]
+
+
+class ProjectMemberQueryServiceRequest(ProjectMemberQueryRequest):
+    requester_id: int
 
 
 class ProjectMemberResponse(BaseModel):

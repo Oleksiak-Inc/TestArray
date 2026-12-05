@@ -1,6 +1,9 @@
 from copy import deepcopy
 from datetime import datetime, timezone
+from typing import Any
 
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from sqlalchemy import and_, func, or_, true
 from sqlalchemy.orm import Session, aliased, joinedload
 
@@ -12,8 +15,6 @@ from app.backend.schemas.test_execution.runs import (
     RunCreateServiceRequest,
     RunDoneResponse,
     RunDoneServiceRequest,
-    RunExecutionBuildServiceRequest,
-    RunExecutionBuildServiceResponse,
     RunExecutionData,
     RunPopulateResponse,
     RunPopulateServiceRequest,
@@ -29,8 +30,6 @@ from app.backend.services.utils.project_permissions import (
 from app.backend.services.test_catalog.visibility_queries import (
     visible_test_case_versions_query,
 )
-from app.backend.services.test_execution.executions import ExecutionService
-
 from app.database.model.test_catalog.categories import Categories
 from app.database.model.test_catalog.statuses import Statuses
 from app.database.model.test_catalog.test_case_versions import TestCaseVersions
@@ -49,10 +48,12 @@ class RunService:
         self.db = db
         self.project_permission_queries = ProjectPermissionQueries(db)
 
-    def build_execution_data(
-        self,
-        request: RunExecutionBuildServiceRequest,
-    ) -> RunExecutionBuildServiceResponse:
+    def create(self, request: RunCreateServiceRequest) -> RunCreateResponse:
+        self.project_permission_queries.require_projects(
+            {request.run.project_id},
+            request.user_id,
+            ProjectPermission.TEST_EXECUTION_SETUP_WRITE_SCOPED,
+        )
         requested_version_ids = {
             version_id
             for group in request.groups
@@ -116,7 +117,28 @@ class RunService:
                 environment = request.environments[environment_index].data
                 for version_id in group.test_case_version_ids:
                     version = versions_by_id[version_id]
-                    ExecutionService.validate_environment(version, environment)
+                    shape = version.environment_shape
+                    if shape is None:
+                        if version.environment_shape_id is not None:
+                            raise RuntimeError(
+                                "Environment shape is missing for test-case version "
+                                f"{version.id}."
+                            )
+                        if environment is not None:
+                            raise ValueError(
+                                "Test-case version "
+                                f"{version.id} does not accept environment data."
+                            )
+                    else:
+                        try:
+                            Draft202012Validator(
+                                shape.environment_shape
+                            ).validate(environment)
+                        except JsonSchemaValidationError as exc:
+                            raise ValueError(
+                                "Invalid environment data for test-case version "
+                                f"{version.id}: {exc.message}"
+                            ) from exc
                     execution_data.append(
                         RunExecutionData(
                             test_case_version_id=version_id,
@@ -126,21 +148,6 @@ class RunService:
 
         if not execution_data:
             raise ValueError("A run must contain at least one execution.")
-        return RunExecutionBuildServiceResponse(executions=execution_data)
-
-    def create(self, request: RunCreateServiceRequest) -> RunCreateResponse:
-        self.project_permission_queries.require_projects(
-            {request.run.project_id},
-            request.user_id,
-            ProjectPermission.TEST_EXECUTION_SETUP_WRITE_SCOPED,
-        )
-        execution_data = self.build_execution_data(
-            RunExecutionBuildServiceRequest(
-                environments=request.environments,
-                groups=request.groups,
-                user_id=request.user_id,
-            )
-        )
 
         run = Runs(
             name=request.run.name,
@@ -156,22 +163,55 @@ class RunService:
                     test_case_version_id=execution_data_item.test_case_version_id,
                     created_by=request.user_id,
                 )
-                for execution_data_item in execution_data.executions
+                for execution_data_item in execution_data
             ]
             self.db.add_all(executions)
             self.db.flush()
-            execution_service = ExecutionService(self.db)
             for execution, execution_data_item in zip(
                 executions,
-                execution_data.executions,
+                execution_data,
                 strict=True,
             ):
-                execution_service.add_revision(
-                    execution,
-                    actor_id=request.user_id,
-                    action="created",
-                    environment=deepcopy(execution_data_item.environment),
+                state_fields = (
+                    "assigned_to",
+                    "started_at",
+                    "started_by",
+                    "completed_at",
+                    "completed_by",
+                    "status_id",
+                    "actual_result",
+                    "environment",
+                    "valid",
                 )
+                state: dict[str, Any] = {}
+                for field in state_fields:
+                    if field == "environment":
+                        state[field] = deepcopy(execution_data_item.environment)
+                    else:
+                        state[field] = None if field != "valid" else True
+                revision_number = (
+                    self.db.query(
+                        func.coalesce(
+                            func.max(ExecutionRevisions.revision_number),
+                            0,
+                        )
+                    )
+                    .filter(ExecutionRevisions.execution_id == execution.id)
+                    .scalar()
+                    + 1
+                )
+                execution.timeline_sequence += 1
+                revision = ExecutionRevisions(
+                    execution_id=execution.id,
+                    revision_number=revision_number,
+                    timeline_sequence=execution.timeline_sequence,
+                    action="created",
+                    created_at=datetime.now(timezone.utc),
+                    created_by=request.user_id,
+                    **state,
+                )
+                self.db.add(revision)
+                self.db.flush()
             response = RunCreateResponse(
                 id=run.id,
                 name=run.name,
@@ -215,13 +255,100 @@ class RunService:
         if run.done_at is not None:
             raise ValueError("A closed run cannot be populated.")
 
-        execution_data = self.build_execution_data(
-            RunExecutionBuildServiceRequest(
-                environments=request.environments,
-                groups=request.groups,
-                user_id=request.user_id,
+        requested_version_ids = {
+            version_id
+            for group in request.groups
+            for version_id in group.test_case_version_ids
+        }
+        case_ids = {
+            test_case_id
+            for (test_case_id,) in (
+                self.db.query(TestCaseVersions.test_case_id)
+                .filter(TestCaseVersions.id.in_(requested_version_ids))
+                .all()
             )
+        }
+        if case_ids:
+            self.db.query(TestCases.id).filter(
+                TestCases.id.in_(case_ids)
+            ).with_for_update().all()
+
+        versions = (
+            visible_test_case_versions_query(
+                self.db,
+                self.project_permission_queries,
+                request.user_id,
+            )
+            .filter(TestCaseVersions.id.in_(requested_version_ids))
+            .options(
+                joinedload(TestCaseVersions.test_case)
+                .joinedload(TestCases.category)
+                .joinedload(Categories.test_suite),
+                joinedload(TestCaseVersions.environment_shape),
+            )
+            .all()
         )
+        versions_by_id = {version.id: version for version in versions}
+        if requested_version_ids != versions_by_id.keys():
+            raise ValueError(
+                "One or more test-case versions do not exist or are not visible."
+            )
+
+        restricted_project_ids = {
+            version.test_case.category.test_suite.project_id
+            for version in versions
+            if version.test_case.category.test_suite.project_id is not None
+        }
+        self.project_permission_queries.require_projects(
+            restricted_project_ids,
+            request.user_id,
+            ProjectPermission.TEST_CATALOG_READ_SCOPED,
+        )
+
+        execution_data: list[RunExecutionData] = []
+        for group in request.groups:
+            for environment_index in group.environment_indices:
+                if (
+                    environment_index < 0
+                    or environment_index >= len(request.environments)
+                ):
+                    raise ValueError(
+                        f"Environment index {environment_index} is out of range."
+                    )
+                environment = request.environments[environment_index].data
+                for version_id in group.test_case_version_ids:
+                    version = versions_by_id[version_id]
+                    shape = version.environment_shape
+                    if shape is None:
+                        if version.environment_shape_id is not None:
+                            raise RuntimeError(
+                                "Environment shape is missing for test-case version "
+                                f"{version.id}."
+                            )
+                        if environment is not None:
+                            raise ValueError(
+                                "Test-case version "
+                                f"{version.id} does not accept environment data."
+                            )
+                    else:
+                        try:
+                            Draft202012Validator(
+                                shape.environment_shape
+                            ).validate(environment)
+                        except JsonSchemaValidationError as exc:
+                            raise ValueError(
+                                "Invalid environment data for test-case version "
+                                f"{version.id}: {exc.message}"
+                            ) from exc
+                    execution_data.append(
+                        RunExecutionData(
+                            test_case_version_id=version_id,
+                            environment=deepcopy(environment),
+                        )
+                    )
+
+        if not execution_data:
+            raise ValueError("A run must contain at least one execution.")
         try:
             executions = [
                 Executions(
@@ -229,22 +356,55 @@ class RunService:
                     test_case_version_id=execution_data_item.test_case_version_id,
                     created_by=request.user_id,
                 )
-                for execution_data_item in execution_data.executions
+                for execution_data_item in execution_data
             ]
             self.db.add_all(executions)
             self.db.flush()
-            execution_service = ExecutionService(self.db)
             for execution, execution_data_item in zip(
                 executions,
-                execution_data.executions,
+                execution_data,
                 strict=True,
             ):
-                execution_service.add_revision(
-                    execution,
-                    actor_id=request.user_id,
-                    action="created",
-                    environment=deepcopy(execution_data_item.environment),
+                state_fields = (
+                    "assigned_to",
+                    "started_at",
+                    "started_by",
+                    "completed_at",
+                    "completed_by",
+                    "status_id",
+                    "actual_result",
+                    "environment",
+                    "valid",
                 )
+                state: dict[str, Any] = {}
+                for field in state_fields:
+                    if field == "environment":
+                        state[field] = deepcopy(execution_data_item.environment)
+                    else:
+                        state[field] = None if field != "valid" else True
+                revision_number = (
+                    self.db.query(
+                        func.coalesce(
+                            func.max(ExecutionRevisions.revision_number),
+                            0,
+                        )
+                    )
+                    .filter(ExecutionRevisions.execution_id == execution.id)
+                    .scalar()
+                    + 1
+                )
+                execution.timeline_sequence += 1
+                revision = ExecutionRevisions(
+                    execution_id=execution.id,
+                    revision_number=revision_number,
+                    timeline_sequence=execution.timeline_sequence,
+                    action="created",
+                    created_at=datetime.now(timezone.utc),
+                    created_by=request.user_id,
+                    **state,
+                )
+                self.db.add(revision)
+                self.db.flush()
             response = RunPopulateResponse(
                 run_id=run.id,
                 execution_ids=[execution.id for execution in executions],
@@ -394,9 +554,29 @@ class RunService:
         ) in execution_rows:
             visible_version = visible_versions_by_id.get(version.id)
             version_response = (
-                ExecutionService.version_response_with_statuses(
-                    visible_version,
-                    statuses_by_set_id[visible_version.status_set_id],
+                RunTestCaseVersionResponse(
+                    id=visible_version.id,
+                    test_case_id=visible_version.test_case_id,
+                    created_by=visible_version.created_by,
+                    category_id=visible_version.test_case.category_id,
+                    category_name=visible_version.test_case.category.name,
+                    test_suite_name=visible_version.test_case.category.test_suite.name,
+                    status_set_id=visible_version.status_set_id,
+                    environment_shape_id=visible_version.environment_shape_id,
+                    environment_shape=(
+                        visible_version.environment_shape.environment_shape
+                        if visible_version.environment_shape is not None
+                        else None
+                    ),
+                    release_ready=visible_version.release_ready,
+                    parent_version_id=visible_version.parent_version_id,
+                    copied_from_version_id=visible_version.copied_from_version_id,
+                    name=visible_version.name,
+                    description=visible_version.description,
+                    steps=visible_version.steps,
+                    expected_result=visible_version.expected_result,
+                    created_at=visible_version.created_at,
+                    statuses=statuses_by_set_id[visible_version.status_set_id],
                 )
                 if visible_version is not None
                 else None

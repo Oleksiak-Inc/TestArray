@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.backend.api.v1.identity.platform_authorization import has_permission
@@ -9,14 +9,16 @@ from app.backend.schemas.identity.platform_authorization import (
 from app.backend.schemas.projects.project_members import (
     ProjectMemberActionRequest,
     ProjectMemberAssignmentServiceRequest,
-    ProjectMemberFilterParams,
     ProjectMemberJoinResponse,
+    ProjectMemberQueryRequest,
+    ProjectMemberQueryServiceRequest,
     ProjectMemberResponse,
     ProjectMemberRolesUpdateRequest,
     ProjectMemberRolesUpdateServiceRequest,
 )
 from app.backend.schemas.projects.project_roles import (
-    ProjectRoleFilterParams,
+    ProjectRoleQueryRequest,
+    ProjectRoleQueryServiceRequest,
     ProjectRoleResponse,
 )
 from app.backend.services.projects.project_members import ProjectMembersService
@@ -35,18 +37,16 @@ router = APIRouter(tags=["project_member"])
     response_model=list[ProjectRoleResponse],
 )
 def query_project_roles(
-    queries: list[ProjectRoleFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: ProjectRoleQueryRequest,
     db: Session = Depends(get_db),
     _: PlatformAuthorizationResponse = Depends(
         has_permission(permission=PlatformPermission.PROJECT_MEMBERS_READ)
     ),
 ) -> list[ProjectRoleResponse]:
     return ProjectRoleService(db).query(
-        queries,
-        offset=offset,
-        limit=limit,
+        ProjectRoleQueryServiceRequest(
+            **request.model_dump(),
+        )
     )
 
 
@@ -55,19 +55,17 @@ def query_project_roles(
     response_model=list[ProjectMemberJoinResponse],
 )
 def query_project_memberships(
-    queries: list[ProjectMemberFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: ProjectMemberQueryRequest,
     db: Session = Depends(get_db),
     permission_check: PlatformAuthorizationResponse = Depends(
         has_permission(permission=PlatformPermission.PROJECT_MEMBERS_READ)
     ),
 ) -> list[ProjectMemberJoinResponse]:
     return ProjectMembersService(db).query(
-        queries,
-        requester_id=permission_check.user_id,
-        offset=offset,
-        limit=limit,
+        ProjectMemberQueryServiceRequest(
+            **request.model_dump(),
+            requester_id=permission_check.user_id,
+        )
     )
 
 

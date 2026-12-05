@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
 # App imports
-from app.backend.schemas.identity.authentication import LoginRequest
+from app.backend.schemas.identity.authentication import LoginServiceRequest
 from app.backend.schemas.security.session import (
     LoginResponse,
     SessionResponse,
@@ -16,28 +16,30 @@ from app.utils.config import settings
 from app.utils.security.password import PasswordHasher
 from app.utils.security.session_tokens import generate_secret, hash_secret
 
+
+class InvalidCredentialsError(ValueError):
+    pass
+
+
 class AuthenticationService:
     def __init__(self, db: Session):
         self.db = db
 
     def login(
         self,
-        login_data: LoginRequest,
-        *,
-        user_agent: str | None,
-        ip_address: str | None,
-    ) -> LoginResponse | None:
+        login_data: LoginServiceRequest,
+    ) -> LoginResponse:
         email = str(login_data.email).lower()
         user = self.db.query(Users).filter(Users.email == email).first()
         if not user:
-            return None
+            raise InvalidCredentialsError("Invalid credentials.")
         if not user.active:
-            return None
+            raise InvalidCredentialsError("Invalid credentials.")
         if not user.password:
-            return None
+            raise InvalidCredentialsError("Invalid credentials.")
 
         if not PasswordHasher.verify(login_data.password, user.password):
-            return None
+            raise InvalidCredentialsError("Invalid credentials.")
 
         try:
             created_at = datetime.now(timezone.utc)
@@ -50,8 +52,8 @@ class AuthenticationService:
                 + timedelta(seconds=settings.ACCESS_TOKEN_EXPIRE_SECONDS),
                 ended_at=created_at
                 + timedelta(seconds=settings.ACCESS_TOKEN_EXPIRE_SECONDS),
-                user_agent=user_agent,
-                ip_address=ip_address,
+                user_agent=login_data.user_agent,
+                ip_address=login_data.ip_address,
             )
             self.db.add(session)
             user.last_login_at = datetime.now(timezone.utc)

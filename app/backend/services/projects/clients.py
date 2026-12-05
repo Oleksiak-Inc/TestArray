@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.backend.services.utils.project_permissions import ProjectPermissionQueries
 from app.backend.schemas.projects.clients import (
     ClientCreateServiceRequest,
-    ClientFilterParams,
+    ClientQueryServiceRequest,
     ClientResponse,
     ClientUpdateRequest,
 )
@@ -24,28 +24,25 @@ class ClientService:
 
     def query(
         self,
-        queries: list[ClientFilterParams],
-        *,
-        user_id: int,
-        offset: int = 0,
-        limit: int = 50,
+        request: ClientQueryServiceRequest,
     ) -> list[ClientResponse]:
+        queries = request.queries
         if not queries:
             return []
 
         has_scoped_client_permission = Clients.projects.any(
             Projects.id.in_(
                 self.project_permission_queries.projects_with_permission(
-                    user_id=user_id,
+                    user_id=request.user_id,
                     permission=ProjectPermission.PROJECT_READ_SCOPED,
                 )
             )
         )
         alternatives = []
-        for request in queries:
+        for filter_request in queries:
             conditions = [
                 getattr(Clients, field) == value
-                for field, value in request.model_dump(
+                for field, value in filter_request.model_dump(
                     exclude_none=True
                 ).items()
             ]
@@ -55,8 +52,8 @@ class ClientService:
             self.db.query(Clients)
             .filter(has_scoped_client_permission, or_(*alternatives))
             .order_by(Clients.id)
-            .offset(offset)
-            .limit(limit)
+            .offset(request.offset)
+            .limit(request.limit)
             .all()
         )
         return [

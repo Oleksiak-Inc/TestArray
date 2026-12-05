@@ -1,6 +1,6 @@
 from typing import NoReturn
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.backend.api.v1.identity.platform_authorization import has_permission
@@ -24,7 +24,8 @@ from app.backend.schemas.test_catalog.test_cases import (
     TestCaseDeleteServiceRequest,
     TestCaseForkRequest,
     TestCaseForkServiceRequest,
-    TestCaseQueryFilterParams,
+    TestCaseQueryRequest,
+    TestCaseQueryServiceRequest,
     TestCaseQueryResponse,
     TestCaseVersionDeleteServiceRequest,
     TestCaseVersionDeleteResponse,
@@ -94,19 +95,17 @@ def fork_test_case(
     response_model=list[TestCaseQueryResponse],
 )
 def query_test_cases(
-    queries: list[TestCaseQueryFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: TestCaseQueryRequest,
     db: Session = Depends(get_db),
     permission_check: PlatformAuthorizationResponse = Depends(
         has_permission(permission=PlatformPermission.TEST_CATALOG_READ)
     ),
 ) -> list[TestCaseQueryResponse]:
     return TestCaseService(db).query(
-        queries,
-        user_id=permission_check.user_id,
-        offset=offset,
-        limit=limit,
+        TestCaseQueryServiceRequest(
+            **request.model_dump(),
+            user_id=permission_check.user_id,
+        )
     )
 
 

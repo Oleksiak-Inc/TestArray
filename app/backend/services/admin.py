@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.backend.schemas.common import ActionResponse
 from app.database.model.identity.users import Users
-from app.backend.schemas.identity.user import UserActivationRequest
+from app.backend.schemas.identity.user import UserActivationServiceRequest
 from app.database.model.security.sessions import Sessions
 from app.backend.services.identity.platform_admin_audit import (
     record_platform_admin_audit,
@@ -16,9 +16,7 @@ class AdminService:
 
     def activate_user(
         self,
-        user_details: UserActivationRequest,
-        *,
-        actor_user_id: int,
+        user_details: UserActivationServiceRequest,
     ) -> ActionResponse:
 
         email = str(user_details.email).lower()
@@ -32,7 +30,7 @@ class AdminService:
         record_platform_admin_audit(
             self.db,
             action="user_activated",
-            actor_user_id=actor_user_id,
+            actor_user_id=user_details.actor_user_id,
             target_user_id=user.id,
             before_state={"active": was_active},
             after_state={"active": True},
@@ -46,9 +44,7 @@ class AdminService:
 
     def deactivate_user(
         self,
-        user_details: UserActivationRequest,
-        *,
-        actor_user_id: int,
+        user_details: UserActivationServiceRequest,
     ) -> ActionResponse:
 
         email = str(user_details.email).lower()
@@ -73,7 +69,7 @@ class AdminService:
         record_platform_admin_audit(
             self.db,
             action="user_deactivated",
-            actor_user_id=actor_user_id,
+            actor_user_id=user_details.actor_user_id,
             target_user_id=user.id,
             before_state={"active": was_active},
             after_state={"active": False},

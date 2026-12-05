@@ -1,6 +1,6 @@
 from pydantic import BaseModel, ConfigDict
 
-from app.backend.schemas.common import BaseSchema
+from app.backend.schemas.common import BaseSchema, PaginationQueryParams
 from app.backend.schemas.projects.projects import ProjectResponse
 
 class ClientCreateRequest(BaseModel):
@@ -18,6 +18,15 @@ class ClientCreateServiceRequest(BaseModel):
 class ClientFilterParams(BaseSchema):
     id: int | None = None
     name: str | None = None
+
+
+class ClientQueryRequest(PaginationQueryParams):
+    queries: list[ClientFilterParams]
+
+
+class ClientQueryServiceRequest(ClientQueryRequest):
+    user_id: int
+
 
 class ClientUpdateRequest(BaseModel):
     id: int

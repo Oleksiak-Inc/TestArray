@@ -5,8 +5,8 @@ from app.database.model.identity.user_groups import UserGroups
 from app.database.model.identity.user_group_permissions import GroupPermissions
 from app.database.model.identity.platform_permissions import PlatformPermissions
 from app.backend.schemas.identity.user_groups import (
-    UserGroupFilterParams,
     PlatformPermissionSummary,
+    UserGroupQueryServiceRequest,
     UserGroupResponse,
 )
 
@@ -16,17 +16,15 @@ class UserGroupsService:
 
     def query(
         self,
-        queries: list[UserGroupFilterParams],
-        *,
-        offset: int = 0,
-        limit: int = 50,
+        request: UserGroupQueryServiceRequest,
     ) -> list[UserGroupResponse]:
+        queries = request.queries
         if not queries:
             return []
 
         alternatives = []
-        for request in queries:
-            filters = request.model_dump(exclude_none=True)
+        for filter_request in queries:
+            filters = filter_request.model_dump(exclude_none=True)
             user_id = filters.pop("user_id", None)
             conditions = [
                 getattr(UserGroups, field) == value
@@ -42,8 +40,8 @@ class UserGroupsService:
             self.db.query(UserGroups)
             .filter(or_(*alternatives))
             .order_by(UserGroups.id)
-            .offset(offset)
-            .limit(limit)
+            .offset(request.offset)
+            .limit(request.limit)
             .all()
         )
         group_permissions = (

@@ -5,8 +5,14 @@ from sqlalchemy.orm import Session
 # app imports
 from app.database.session import get_db
 from app.utils.config import settings
-from app.backend.schemas.identity.authentication import LoginRequest
-from app.backend.services.identity.authentication import AuthenticationService
+from app.backend.schemas.identity.authentication import (
+    LoginRequest,
+    LoginServiceRequest,
+)
+from app.backend.services.identity.authentication import (
+    AuthenticationService,
+    InvalidCredentialsError,
+)
 from app.backend.services.security.session import SessionService
 from app.backend.schemas.security.session import SessionResponse, SessionSecret
 
@@ -22,18 +28,20 @@ def login(
     response: Response,
     db: Session = Depends(get_db),
 ):
-    login_result = AuthenticationService(db).login(
-        login_data=login_data,
-        user_agent=request.headers.get("user-agent"),
-        ip_address=(
-            request.client.host
-            if request.client is not None
-            else None
-        ),
-    )
-
-    if not login_result:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
+    try:
+        login_result = AuthenticationService(db).login(
+            login_data=LoginServiceRequest(
+                **login_data.model_dump(),
+                user_agent=request.headers.get("user-agent"),
+                ip_address=(
+                    request.client.host
+                    if request.client is not None
+                    else None
+                ),
+            ),
+        )
+    except InvalidCredentialsError as exc:
+        raise HTTPException(status_code=401, detail="Invalid credentials") from exc
 
     response.set_cookie(
         key="session_secret",
@@ -56,13 +64,13 @@ def logout(
         response.delete_cookie(key="session_secret", path="/")
         raise HTTPException(status_code=401, detail="Missing session secret")
 
-    session: SessionResponse | None = SessionService(db).revoke(
+    revoke_result = SessionService(db).revoke(
         session_secret=SessionSecret(session_secret=session_secret)
     )
 
     response.delete_cookie(key="session_secret", path="/")
 
-    if not session:
+    if revoke_result.session is None:
         raise HTTPException(status_code=401, detail="Invalid session")
 
-    return [session]
+    return [revoke_result.session]

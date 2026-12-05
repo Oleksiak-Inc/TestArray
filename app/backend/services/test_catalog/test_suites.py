@@ -1,5 +1,5 @@
 from sqlalchemy import and_, exists, or_, true
-from sqlalchemy.orm import Query, Session, aliased, joinedload
+from sqlalchemy.orm import Session, aliased, joinedload
 
 from app.backend.library.permissions_library import ProjectPermission
 from app.backend.schemas.test_catalog.categories import CategoryResponse
@@ -12,7 +12,7 @@ from app.backend.schemas.test_catalog.test_cases import (
 from app.backend.schemas.test_catalog.test_suites import (
     TestSuiteCreateServiceRequest,
     TestSuiteDeleteServiceRequest,
-    TestSuiteFilterParams,
+    TestSuiteQueryServiceRequest,
     TestSuiteResponse,
     TestSuiteSummaryResponse,
 )
@@ -37,27 +37,56 @@ class TestSuiteService:
 
     def query(
         self,
-        queries: list[TestSuiteFilterParams],
-        *,
-        user_id: int,
-        offset: int = 0,
-        limit: int = 50,
+        request: TestSuiteQueryServiceRequest,
     ) -> list[TestSuiteResponse]:
+        queries = request.queries
         if not queries:
             return []
 
+        suite_query = visible_test_suites_query(
+            self.db,
+            self.project_permission_queries,
+            request.user_id,
+        )
+        alternatives = []
+        for filter_request in queries:
+            conditions = []
+            if filter_request.test_suite_id is not None:
+                conditions.append(TestSuites.id.in_(filter_request.test_suite_id))
+            if filter_request.test_suite_name is not None:
+                conditions.append(TestSuites.name.in_(filter_request.test_suite_name))
+            if filter_request.project_id is not None:
+                conditions.append(TestSuites.project_id.in_(filter_request.project_id))
+            if filter_request.project_name is not None:
+                project_ids = (
+                    self.db.query(Projects.id)
+                    .filter(Projects.name.in_(filter_request.project_name))
+                )
+                conditions.append(TestSuites.project_id.in_(project_ids))
+            if filter_request.category_id is not None:
+                conditions.append(
+                    exists().where(
+                        and_(
+                            Categories.test_suite_id == TestSuites.id,
+                            Categories.id.in_(filter_request.category_id),
+                        )
+                    )
+                )
+            if filter_request.category_name is not None:
+                conditions.append(
+                    exists().where(
+                        and_(
+                            Categories.test_suite_id == TestSuites.id,
+                            Categories.name.in_(filter_request.category_name),
+                        )
+                    )
+                )
+            alternatives.append(and_(*conditions) if conditions else true())
         suite_rows = (
-            self.apply_filters(
-                visible_test_suites_query(
-                    self.db,
-                    self.project_permission_queries,
-                    user_id,
-                ),
-                queries,
-            )
+            suite_query.filter(or_(*alternatives))
             .order_by(TestSuites.id)
-            .offset(offset)
-            .limit(limit)
+            .offset(request.offset)
+            .limit(request.limit)
             .all()
         )
         suite_ids = [suite.id for suite in suite_rows]
@@ -141,7 +170,26 @@ class TestSuiteService:
         }
         for version in histories:
             versions_by_case[version.test_case_id].append(
-                self.version_response(version)
+                TestCaseVersionResponse(
+                    id=version.id,
+                    test_case_id=version.test_case_id,
+                    created_by=version.created_by,
+                    status_set_id=version.status_set_id,
+                    environment_shape_id=version.environment_shape_id,
+                    environment_shape=(
+                        version.environment_shape.environment_shape
+                        if version.environment_shape is not None
+                        else None
+                    ),
+                    release_ready=version.release_ready,
+                    parent_version_id=version.parent_version_id,
+                    copied_from_version_id=version.copied_from_version_id,
+                    name=version.name,
+                    description=version.description,
+                    steps=version.steps,
+                    expected_result=version.expected_result,
+                    created_at=version.created_at,
+                )
             )
 
         cases_by_suite: dict[int, list[TestCaseQueryResponse]] = {
@@ -153,6 +201,49 @@ class TestSuiteService:
                 for suite in suite_rows
                 if suite.id == category.test_suite_id
             )
+            tip_response = TestCaseVersionResponse(
+                id=tip.id,
+                test_case_id=tip.test_case_id,
+                created_by=tip.created_by,
+                status_set_id=tip.status_set_id,
+                environment_shape_id=tip.environment_shape_id,
+                environment_shape=(
+                    tip.environment_shape.environment_shape
+                    if tip.environment_shape is not None
+                    else None
+                ),
+                release_ready=tip.release_ready,
+                parent_version_id=tip.parent_version_id,
+                copied_from_version_id=tip.copied_from_version_id,
+                name=tip.name,
+                description=tip.description,
+                steps=tip.steps,
+                expected_result=tip.expected_result,
+                created_at=tip.created_at,
+            )
+            case_versions = versions_by_case[test_case.id]
+            versions_by_parent: dict[
+                int | None,
+                list[TestCaseVersionResponse],
+            ] = {}
+            for version in case_versions:
+                versions_by_parent.setdefault(
+                    version.parent_version_id,
+                    [],
+                ).append(version)
+            roots = versions_by_parent.get(None, [])
+            if len(roots) != 1 or any(
+                len(children) > 1 for children in versions_by_parent.values()
+            ):
+                raise ValueError("Test case version history is not linear.")
+            ordered_versions: list[TestCaseVersionResponse] = []
+            current_version: TestCaseVersionResponse | None = roots[0]
+            while current_version is not None:
+                ordered_versions.append(current_version)
+                children = versions_by_parent.get(current_version.id, [])
+                current_version = children[0] if children else None
+            if len(ordered_versions) != len(case_versions):
+                raise ValueError("Test case version history is not a single chain.")
             cases_by_suite[category.test_suite_id].append(
                 TestCaseQueryResponse(
                     id=test_case.id,
@@ -164,10 +255,8 @@ class TestSuiteService:
                     category_name=category.name,
                     status_set_id=status_set.id,
                     status_set_name=status_set.name,
-                    tip_version=self.version_response(tip),
-                    versions=self.ordered_responses(
-                        versions_by_case[test_case.id]
-                    ),
+                    tip_version=tip_response,
+                    versions=ordered_versions,
                 )
             )
 
@@ -216,7 +305,13 @@ class TestSuiteService:
         except Exception:
             self.db.rollback()
             raise
-        return self.summary_response(suite)
+        return TestSuiteSummaryResponse(
+            id=suite.id,
+            name=suite.name,
+            project_id=suite.project_id,
+            creator_id=suite.creator_id,
+            created_at=suite.created_at,
+        )
 
     def delete(
         self,
@@ -235,51 +330,6 @@ class TestSuiteService:
         except Exception:
             self.db.rollback()
             raise
-        return self.summary_response(suite)
-
-    def apply_filters(
-        self,
-        query: Query,
-        queries: list[TestSuiteFilterParams],
-    ) -> Query:
-        alternatives = []
-        for request in queries:
-            conditions = []
-            if request.test_suite_id is not None:
-                conditions.append(TestSuites.id.in_(request.test_suite_id))
-            if request.test_suite_name is not None:
-                conditions.append(TestSuites.name.in_(request.test_suite_name))
-            if request.project_id is not None:
-                conditions.append(TestSuites.project_id.in_(request.project_id))
-            if request.project_name is not None:
-                project_ids = (
-                    self.db.query(Projects.id)
-                    .filter(Projects.name.in_(request.project_name))
-                )
-                conditions.append(TestSuites.project_id.in_(project_ids))
-            if request.category_id is not None:
-                conditions.append(
-                    exists().where(
-                        and_(
-                            Categories.test_suite_id == TestSuites.id,
-                            Categories.id.in_(request.category_id),
-                        )
-                    )
-                )
-            if request.category_name is not None:
-                conditions.append(
-                    exists().where(
-                        and_(
-                            Categories.test_suite_id == TestSuites.id,
-                            Categories.name.in_(request.category_name),
-                        )
-                    )
-                )
-            alternatives.append(and_(*conditions) if conditions else true())
-        return query.filter(or_(*alternatives))
-
-    @staticmethod
-    def summary_response(suite: TestSuites) -> TestSuiteSummaryResponse:
         return TestSuiteSummaryResponse(
             id=suite.id,
             name=suite.name,
@@ -287,50 +337,3 @@ class TestSuiteService:
             creator_id=suite.creator_id,
             created_at=suite.created_at,
         )
-
-    @staticmethod
-    def version_response(
-        version: TestCaseVersions,
-    ) -> TestCaseVersionResponse:
-        return TestCaseVersionResponse(
-            id=version.id,
-            test_case_id=version.test_case_id,
-            created_by=version.created_by,
-            status_set_id=version.status_set_id,
-            environment_shape_id=version.environment_shape_id,
-            environment_shape=(
-                version.environment_shape.environment_shape
-                if version.environment_shape is not None
-                else None
-            ),
-            release_ready=version.release_ready,
-            parent_version_id=version.parent_version_id,
-            copied_from_version_id=version.copied_from_version_id,
-            name=version.name,
-            description=version.description,
-            steps=version.steps,
-            expected_result=version.expected_result,
-            created_at=version.created_at,
-        )
-
-    @staticmethod
-    def ordered_responses(
-        versions: list[TestCaseVersionResponse],
-    ) -> list[TestCaseVersionResponse]:
-        by_parent: dict[int | None, list[TestCaseVersionResponse]] = {}
-        for version in versions:
-            by_parent.setdefault(version.parent_version_id, []).append(version)
-        roots = by_parent.get(None, [])
-        if len(roots) != 1 or any(
-            len(children) > 1 for children in by_parent.values()
-        ):
-            raise ValueError("Test case version history is not linear.")
-        ordered: list[TestCaseVersionResponse] = []
-        current: TestCaseVersionResponse | None = roots[0]
-        while current is not None:
-            ordered.append(current)
-            children = by_parent.get(current.id, [])
-            current = children[0] if children else None
-        if len(ordered) != len(versions):
-            raise ValueError("Test case version history is not a single chain.")
-        return ordered

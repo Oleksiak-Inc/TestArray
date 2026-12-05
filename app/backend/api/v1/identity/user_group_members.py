@@ -1,13 +1,16 @@
 # system imports
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 # project imports
 from app.backend.schemas.identity.user_group_members import (
     GroupMemberActionRequest,
-    GroupMemberFilterParams,
+    GroupMemberActionsServiceRequest,
     GroupMemberJoinResponse,
+    GroupMemberQueryRequest,
+    GroupMemberQueryServiceRequest,
     GroupMembershipReplacementRequest,
+    GroupMembershipReplacementServiceRequest,
     GroupMemberResponse,
 )
 from app.backend.schemas.identity.platform_authorization import (
@@ -37,8 +40,10 @@ def assign_users_to_groups(
 ):
     try:
         assigned_groups: list[GroupMemberResponse] = UserGroupMembersService(db).assign(
-            actions,
-            actor_user_id=permission_check.user_id,
+            GroupMemberActionsServiceRequest(
+                actions=actions,
+                actor_user_id=permission_check.user_id,
+            )
         )
         return assigned_groups
     except ValueError as e:
@@ -57,8 +62,10 @@ def remove_users_from_groups(
 ):
     try:
         removed_groups: list[GroupMemberResponse] = UserGroupMembersService(db).remove(
-            actions,
-            actor_user_id=permission_check.user_id,
+            GroupMemberActionsServiceRequest(
+                actions=actions,
+                actor_user_id=permission_check.user_id,
+            )
         )
         return removed_groups
     except ValueError as e:
@@ -78,9 +85,10 @@ def replace_user_groups(
 ):
     try:
         return UserGroupMembersService(db).replace_user_groups(
-            request.user_id,
-            request.group_ids,
-            actor_user_id=permission_check.user_id,
+            GroupMembershipReplacementServiceRequest(
+                **request.model_dump(),
+                actor_user_id=permission_check.user_id,
+            )
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -98,13 +106,11 @@ def replace_user_groups(
     ],
 )
 def query_group_members(
-    queries: list[GroupMemberFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: GroupMemberQueryRequest,
     db: Session = Depends(get_db),
 ):
     return UserGroupMembersService(db).query(
-        queries,
-        offset=offset,
-        limit=limit,
+        GroupMemberQueryServiceRequest(
+            **request.model_dump(),
+        )
     )

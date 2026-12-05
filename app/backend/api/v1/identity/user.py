@@ -1,14 +1,18 @@
 # system imports
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 # app imports
 from app.backend.schemas.identity.user import (
     CurrentUserResponse,
     UserCreateRequest,
-    UserFilterParams,
+    UserQueryRequest,
+    UserQueryServiceRequest,
     UserResponse,
+    UserSearchRequest,
+    UserSearchServiceRequest,
 )
+from app.backend.schemas.identity.platform_authorization import UserPermissionsRequest
 from app.backend.library.permissions_library import PlatformPermission
 from app.backend.services.identity.user import UserService
 from app.backend.api.v1.security.session import validate_session
@@ -32,12 +36,14 @@ router = APIRouter(
     ],
 )
 def query_users(
-    queries: list[UserFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: UserQueryRequest,
     db: Session = Depends(get_db),
 ):
-    return UserService(db).query(queries, offset=offset, limit=limit)
+    return UserService(db).query(
+        UserQueryServiceRequest(
+            **request.model_dump(),
+        )
+    )
 
 
 @router.get(
@@ -61,9 +67,9 @@ def get_current_user(
         active=user.active,
         created_at=user.created_at,
         last_login_at=user.last_login_at,
-        platform_permissions=PlatformAuthorizationService(db).permissions_for_user(
-            user.id
-        ),
+        platform_permissions=PlatformAuthorizationService(db)
+        .permissions_for_user(UserPermissionsRequest(user_id=user.id))
+        .permissions,
     )
 
 
@@ -75,15 +81,13 @@ def get_current_user(
     ],
 )
 def search_users_by_email(
-    email_prefix: str = Query(min_length=1, max_length=255),
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: UserSearchRequest = Depends(),
     db: Session = Depends(get_db),
 ):
     return UserService(db).search_by_email_prefix(
-        email_prefix,
-        offset=offset,
-        limit=limit,
+        UserSearchServiceRequest(
+            **request.model_dump(),
+        )
     )
 
 

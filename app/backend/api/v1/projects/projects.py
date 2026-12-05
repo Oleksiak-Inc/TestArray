@@ -1,12 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.backend.schemas.projects.projects import (
     ProjectCreateRequest,
     ProjectCreateServiceRequest,
-    ProjectFilterParams,
+    ProjectQueryRequest,
+    ProjectQueryServiceRequest,
     ProjectResponse,
-    ProjectUserFilterParams,
+    ProjectUserQueryRequest,
+    ProjectUserQueryServiceRequest,
     ProjectUserResponse,
 )
 from app.backend.services.projects.projects import ProjectService
@@ -44,9 +46,7 @@ def create_project(
 
 @router.post("/projects/query", response_model=list[ProjectResponse])
 def query_projects(
-    queries: list[ProjectFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: ProjectQueryRequest,
     db: Session = Depends(get_db),
     permission_check: PlatformAuthorizationResponse = Depends(
         has_permission(permission=PlatformPermission.CLIENT_PROJECT_READ)
@@ -54,10 +54,10 @@ def query_projects(
 ):
     try:
         return ProjectService(db).query(
-            queries,
-            user_id=permission_check.user_id,
-            offset=offset,
-            limit=limit,
+            ProjectQueryServiceRequest(
+                **request.model_dump(),
+                user_id=permission_check.user_id,
+            )
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -68,9 +68,7 @@ def query_projects(
     response_model=list[ProjectUserResponse],
 )
 def query_project_users(
-    queries: list[ProjectUserFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: ProjectUserQueryRequest,
     db: Session = Depends(get_db),
     permission_check: PlatformAuthorizationResponse = Depends(
         has_permission(permission=PlatformPermission.PROJECT_MEMBERS_READ)
@@ -78,10 +76,10 @@ def query_project_users(
 ) -> list[ProjectUserResponse]:
     try:
         return ProjectService(db).query_users(
-            queries,
-            requester_id=permission_check.user_id,
-            offset=offset,
-            limit=limit,
+            ProjectUserQueryServiceRequest(
+                **request.model_dump(),
+                requester_id=permission_check.user_id,
+            )
         )
     except ProjectPermissionDenied as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc

@@ -5,7 +5,10 @@ from sqlalchemy.orm import Session
 # app imports
 from app.backend.api.v1.identity.platform_authorization import has_permission
 from app.backend.library.permissions_library import PlatformPermission
-from app.backend.schemas.identity.user import UserActivationRequest
+from app.backend.schemas.identity.user import (
+    UserActivationRequest,
+    UserActivationServiceRequest,
+)
 from app.backend.schemas.identity.platform_authorization import (
     PlatformAuthorizationResponse,
 )
@@ -32,8 +35,10 @@ def activate(
 ):
     try:
         response = AdminService(db).activate_user(
-            user_details=user_data,
-            actor_user_id=permission_check.user_id,
+            user_details=UserActivationServiceRequest(
+                **user_data.model_dump(),
+                actor_user_id=permission_check.user_id,
+            ),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

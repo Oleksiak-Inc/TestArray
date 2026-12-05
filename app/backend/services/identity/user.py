@@ -10,8 +10,9 @@ from app.backend.schemas.identity.user import (
     UserCreateRequest,
     UserUpdateRequest,
     UserPasswordUpdateRequest,
-    UserFilterParams,
+    UserQueryServiceRequest,
     UserResponse,
+    UserSearchServiceRequest,
 )
 
 class UserService:
@@ -20,12 +21,9 @@ class UserService:
 
     def search_by_email_prefix(
         self,
-        email_prefix: str,
-        *,
-        offset: int = 0,
-        limit: int = 50,
+        request: UserSearchServiceRequest,
     ) -> list[UserResponse]:
-        prefix = email_prefix.strip().lower()
+        prefix = request.email_prefix.strip().lower()
         if not prefix:
             return []
 
@@ -36,8 +34,8 @@ class UserService:
                 func.lower(Users.email).startswith(prefix, autoescape=True),
             )
             .order_by(Users.email, Users.id)
-            .offset(offset)
-            .limit(limit)
+            .offset(request.offset)
+            .limit(request.limit)
             .all()
         )
         return [
@@ -55,17 +53,15 @@ class UserService:
 
     def query(
         self,
-        queries: list[UserFilterParams],
-        *,
-        offset: int = 0,
-        limit: int = 50,
+        request: UserQueryServiceRequest,
     ) -> list[UserResponse]:
+        queries = request.queries
         if not queries:
             return []
 
         alternatives = []
-        for request in queries:
-            filters = request.model_dump(exclude_none=True)
+        for filter_request in queries:
+            filters = filter_request.model_dump(exclude_none=True)
             conditions = []
             for field, value in filters.items():
                 if field == "email":
@@ -77,8 +73,8 @@ class UserService:
             self.db.query(Users)
             .filter(or_(*alternatives))
             .order_by(Users.id)
-            .offset(offset)
-            .limit(limit)
+            .offset(request.offset)
+            .limit(request.limit)
             .all()
         )
         return [
@@ -93,21 +89,6 @@ class UserService:
             )
             for user in users
         ]
-
-    def create_in_transaction(self, user_create: UserCreateRequest) -> Users:
-        email = str(user_create.email).lower()
-        if self.db.query(Users.id).filter(Users.email == email).first():
-            raise ValueError(f"User with email '{email}' already exists.")
-
-        user = Users(
-            first_name=user_create.first_name,
-            last_name=user_create.last_name,
-            email=email,
-            password=PasswordHasher.hash(user_create.password),
-        )
-        self.db.add(user)
-        self.db.flush()
-        return user
 
     def create(self, user_create: UserCreateRequest) -> UserResponse:
 

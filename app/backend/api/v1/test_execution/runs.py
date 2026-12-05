@@ -3,7 +3,6 @@ from fastapi import (
     Depends,
     File,
     HTTPException,
-    Query,
     UploadFile,
     status,
 )
@@ -26,7 +25,7 @@ from app.backend.schemas.test_execution.runs import (
     ExecutionGetServiceRequest,
     ExecutionAttachmentResponse,
     ExecutionAttachmentUploadServiceRequest,
-    ExecutionAttachmentsFilterParams,
+    ExecutionAttachmentsQueryRequest,
     ExecutionAttachmentsQueryServiceRequest,
     ExecutionStartResponse,
     ExecutionStartServiceRequest,
@@ -45,10 +44,10 @@ from app.backend.schemas.test_execution.runs import (
     RunCreateServiceRequest,
     RunDoneResponse,
     RunDoneServiceRequest,
-    RunFilterParams,
     RunPopulateRequest,
     RunPopulateResponse,
     RunPopulateServiceRequest,
+    RunQueryRequest,
     RunQueryServiceRequest,
     RunResponse,
     RunStartServiceRequest,
@@ -142,8 +141,6 @@ def complete_execution(
 )
 def query_execution_history(
     request: ExecutionHistoryQueryRequest,
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
     db: Session = Depends(get_db),
     permission_check: PlatformAuthorizationResponse = Depends(
         has_permission(permission=PlatformPermission.TEST_EXECUTION_READ)
@@ -154,8 +151,6 @@ def query_execution_history(
             ExecutionHistoryQueryServiceRequest(
                 **request.model_dump(),
                 user_id=permission_check.user_id,
-                offset=offset,
-                limit=limit,
             )
         )
     except ProjectPermissionDenied as exc:
@@ -271,9 +266,7 @@ async def attach_execution_file(
     response_model=list[ExecutionAttachmentResponse],
 )
 def get_execution_attachments(
-    queries: list[ExecutionAttachmentsFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: ExecutionAttachmentsQueryRequest,
     db: Session = Depends(get_db),
     permission_check: PlatformAuthorizationResponse = Depends(
         has_permission(permission=PlatformPermission.TEST_EXECUTION_READ)
@@ -281,10 +274,8 @@ def get_execution_attachments(
 ) -> list[ExecutionAttachmentResponse]:
     return ExecutionService(db).get_attachments(
         ExecutionAttachmentsQueryServiceRequest(
-            queries=queries,
+            **request.model_dump(),
             user_id=permission_check.user_id,
-            offset=offset,
-            limit=limit,
         )
     )
 
@@ -330,9 +321,7 @@ def download_execution_attachment(
 
 @router.post("/runs/query", response_model=list[RunResponse])
 def query_runs(
-    queries: list[RunFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: RunQueryRequest,
     db: Session = Depends(get_db),
     permission_check: PlatformAuthorizationResponse = Depends(
         has_permission(permission=PlatformPermission.TEST_EXECUTION_READ)
@@ -340,10 +329,8 @@ def query_runs(
 ) -> list[RunResponse]:
     return RunService(db).query(
         RunQueryServiceRequest(
-            queries=queries,
+            **request.model_dump(),
             user_id=permission_check.user_id,
-            offset=offset,
-            limit=limit,
         )
     )
 

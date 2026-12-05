@@ -1,10 +1,11 @@
 # system imports
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 # app imports
 from app.backend.schemas.identity.user_groups import (
-    UserGroupFilterParams,
+    UserGroupQueryRequest,
+    UserGroupQueryServiceRequest,
     UserGroupResponse,
 )
 from app.backend.library.permissions_library import PlatformPermission
@@ -26,13 +27,11 @@ router = APIRouter(
     ],
 )
 def query_user_groups(
-    queries: list[UserGroupFilterParams],
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, gt=0, le=500),
+    request: UserGroupQueryRequest,
     db: Session = Depends(get_db),
 ):
     return UserGroupsService(db).query(
-        queries,
-        offset=offset,
-        limit=limit,
+        UserGroupQueryServiceRequest(
+            **request.model_dump(),
+        )
     )

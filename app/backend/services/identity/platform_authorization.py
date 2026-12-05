@@ -3,6 +3,8 @@ from sqlalchemy.orm import Session
 from app.backend.schemas.identity.platform_authorization import (
     PlatformAuthorizationRequest,
     PlatformAuthorizationResponse,
+    UserPermissionsRequest,
+    UserPermissionsResponse,
 )
 from app.database.model.identity.platform_permissions import PlatformPermissions
 from app.database.model.identity.user_group_members import GroupsMembers
@@ -13,8 +15,11 @@ class PlatformAuthorizationService:
     def __init__(self, db: Session):
         self.db = db
 
-    def permissions_for_user(self, user_id: int) -> list[str]:
-        return [
+    def permissions_for_user(
+        self,
+        request: UserPermissionsRequest,
+    ) -> UserPermissionsResponse:
+        permissions = [
             code
             for (code,) in (
                 self.db.query(PlatformPermissions.code)
@@ -26,12 +31,13 @@ class PlatformAuthorizationService:
                     GroupsMembers,
                     GroupsMembers.group_id == GroupPermissions.group_id,
                 )
-                .filter(GroupsMembers.user_id == user_id)
+                .filter(GroupsMembers.user_id == request.user_id)
                 .distinct()
                 .order_by(PlatformPermissions.code)
                 .all()
             )
         ]
+        return UserPermissionsResponse(permissions=permissions)
 
     def has_permission(
         self, authorization_request: PlatformAuthorizationRequest
