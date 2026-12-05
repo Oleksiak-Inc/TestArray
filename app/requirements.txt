@@ -1,0 +1,17 @@
+
+sqlalchemy
+alembic
+pydantic
+pydantic_settings
+dotenv
+psycopg2
+jsonschema
+aiofiles
+
+fastapi
+httpx
+python-multipart
+uvicorn
+pydantic[email]
+passlib
+bcrypt==4.0.1

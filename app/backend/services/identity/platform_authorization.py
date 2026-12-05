@@ -1,0 +1,56 @@
+from app.backend.schemas.identity.platform_authorization import (
+    PlatformAuthorizationRequest,
+    PlatformAuthorizationResponse,
+)
+from app.backend.services.utils.service import BaseOperations
+from app.database.model.identity.platform_permissions import PlatformPermissions
+from app.database.model.identity.user_group_members import GroupsMembers
+from app.database.model.identity.user_group_permissions import GroupPermissions
+
+
+class PlatformAuthorizationService(BaseOperations):
+    def permissions_for_user(self, user_id: int) -> list[str]:
+        return [
+            code
+            for (code,) in (
+                self.db.query(PlatformPermissions.code)
+                .join(
+                    GroupPermissions,
+                    GroupPermissions.permission_id == PlatformPermissions.id,
+                )
+                .join(
+                    GroupsMembers,
+                    GroupsMembers.group_id == GroupPermissions.group_id,
+                )
+                .filter(GroupsMembers.user_id == user_id)
+                .distinct()
+                .order_by(PlatformPermissions.code)
+                .all()
+            )
+        ]
+
+    def has_permission(
+        self, authorization_request: PlatformAuthorizationRequest
+    ) -> PlatformAuthorizationResponse:
+        permission = (
+            self.db.query(PlatformPermissions.id)
+            .join(
+                GroupPermissions,
+                GroupPermissions.permission_id == PlatformPermissions.id,
+            )
+            .join(
+                GroupsMembers,
+                GroupsMembers.group_id == GroupPermissions.group_id,
+            )
+            .filter(
+                GroupsMembers.user_id == authorization_request.user_id,
+                PlatformPermissions.code == authorization_request.permission_code,
+            )
+            .first()
+        )
+
+        return PlatformAuthorizationResponse(
+            user_id=authorization_request.user_id,
+            permission_code=authorization_request.permission_code,
+            has_permission=permission is not None,
+        )

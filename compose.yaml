@@ -1,0 +1,142 @@
+services:
+  database:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-testarray}
+      POSTGRES_USER: ${POSTGRES_USER:-testarray}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-testarray-local-only}
+    volumes:
+      - database-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  migration:
+    build:
+      context: .
+      dockerfile: app/Dockerfile.backend
+    environment: &backend-environment
+      ENVIRONMENT: docker
+      API_V1_STR: /api/v1
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: 8000
+      POSTGRES_SERVER: database
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-testarray}
+      POSTGRES_USER: ${POSTGRES_USER:-testarray}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-testarray-local-only}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-testarray}:${POSTGRES_PASSWORD:-testarray-local-only}@database:5432/${POSTGRES_DB:-testarray}
+      FRONTEND_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+      SECURE_COOKIES: "false"
+      REQUEST_LOGGER_TOKEN: ${REQUEST_LOGGER_TOKEN:-local-docker-logger-token}
+      REQUEST_LOGGER_URL: http://logger:8001
+      REQUEST_LOGGER_TIMEOUT_SECONDS: 3
+      REQUEST_LOGGER_RETRIES: 2
+      UPLOAD_DIR: /data/uploads
+      CHUNK_SIZE: 1048576
+      MAX_FILE_SIZE: 107374182400
+      SUPERUSER_LOGIN: ${SUPERUSER_LOGIN:-admin@example.test}
+      SUPERUSER_PASSWORD: ${SUPERUSER_PASSWORD:-local-only-change-me}
+    depends_on:
+      database:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  logger:
+    build:
+      context: .
+      dockerfile: app/Dockerfile.logger
+    environment:
+      <<: *backend-environment
+    depends_on:
+      database:
+        condition: service_healthy
+      migration:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    command:
+      - uvicorn
+      - app.logger_service:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: app/Dockerfile.backend
+    user: "${UPLOADS_UID:-1000}:${UPLOADS_GID:-1000}"
+    environment:
+      <<: *backend-environment
+      FIRST_ADMIN_BOOTSTRAP_TOKEN: ${FIRST_ADMIN_BOOTSTRAP_TOKEN:-}
+    depends_on:
+      database:
+        condition: service_healthy
+      migration:
+        condition: service_completed_successfully
+      logger:
+        condition: service_healthy
+    ports:
+      - "${BACKEND_PORT:-8002}:8000"
+    volumes:
+      - "${UPLOADS_HOST_DIR:-./uploads}:/data/uploads"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; socket.create_connection(('127.0.0.1', 8000), timeout=2).close()"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    command:
+      - uvicorn
+      - app.run:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "3000:80"
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - -q
+        - --spider
+        - http://127.0.0.1/healthz
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  database-data:

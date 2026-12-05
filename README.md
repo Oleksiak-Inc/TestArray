@@ -1,0 +1,121 @@
+# TestArray backend
+
+TestArray is a test-tracking application under development. The backend is a
+FastAPI service backed by PostgreSQL and SQLAlchemy. Its intended domain
+includes platform/user administration, projects, a versioned test catalog, and
+test execution.
+
+## Documentation
+
+- [Backend architecture and domain model](docs/architecture.md) describes the
+  application layers, current API scope, data model, and known implementation
+  gaps.
+- [Test execution architecture](docs/architecture_test_execution.md) documents
+  the implemented revision history, attachment timeline, completion workflow,
+  permissions, and API contract.
+- [Platform administration design](docs/platform_administration_design.md)
+  records the proposed user administration, platform group assignment, and
+  first-human-admin bootstrap workflows.
+- [Execution revision refactor plan](docs/execution_revision_refactor_plan.md)
+  records the design decisions and implementation sequence for the refactor.
+- [API request logging design](docs/request_logging_design.md) outlines
+  request telemetry, session-ID correlation, and durable delivery.
+- When running, FastAPI serves interactive API documentation at
+  `/<API_V1_STR>/docs` and OpenAPI JSON at `/<API_V1_STR>/openapi.json`.
+  `API_V1_STR` is set in the application environment.
+
+## Run locally
+
+The complete development stack runs in Docker Compose: PostgreSQL, one-shot
+Alembic migration, backend API, request logger, and frontend. Docker Compose
+provides local-only development defaults; override credentials before using
+the stack beyond a local development machine.
+
+To override the local defaults, export `POSTGRES_PASSWORD`,
+`REQUEST_LOGGER_TOKEN`, and `SUPERUSER_PASSWORD` in the shell or define them
+in a root `.env` file read by Compose. The same logger token is passed to the
+backend and logger automatically.
+
+For a first human platform administrator, generate a one-time
+`FIRST_ADMIN_BOOTSTRAP_TOKEN` (at least 32 characters) and provide it through
+the deployment secret store or root `.env` file. After migrations and startup
+seeding have completed, run
+`docker compose exec backend python -m app.backend.bootstrap.first_admin`.
+The command prompts for the token and account details without placing the
+password or token in command arguments. Remove the token from the environment
+and restart the backend after successful bootstrap. A database marker prevents
+the CLI from completing a second time.
+
+From the project root:
+
+```sh
+docker compose up --build
+```
+
+Open the frontend at <http://localhost:3000> and the backend API docs at
+<http://localhost:8002/api/v1/docs>. The backend is published on host port
+8002 by default to avoid conflicts with an existing local API on port 8000;
+override `BACKEND_PORT` if needed. The frontend proxies API calls to the
+backend, while the backend sends each request event to the internal logger
+service. PostgreSQL and the logger are not published to the host. Database data
+is preserved in a named volume. Uploaded attachments are stored on the host,
+outside the containers: set `UPLOADS_HOST_DIR` in the root `.env` file to the
+desired host directory, for example:
+
+```dotenv
+UPLOADS_HOST_DIR=/path/to/your/attachment-storage
+UPLOADS_UID=1000
+UPLOADS_GID=1000
+```
+
+It defaults to `./uploads` relative to the Compose project directory and is
+mounted into the backend at `/data/uploads`. `UPLOADS_UID` and `UPLOADS_GID`
+set the backend process identity so it can write to the mounted directory;
+their defaults match the common WSL/Linux user ID `1000`. If the directory is
+owned by another user, set these to the directory owner's numeric IDs (check
+with `id -u` and `id -g`).
+
+To stop the stack, press Ctrl+C. To stop it in the background, use
+`docker compose down`; this keeps database and upload data.
+`docker compose down --volumes` removes the database volume, but does not
+remove host-stored uploads.
+
+The backend configuration is defined in [config.py](app/utils/config.py).
+For manual non-container development, configure its required environment
+values and run the [backend](app/run.py) and [logger](app/logger_service.py)
+as separate processes.
+
+The application lifespan seeds permission catalogs, project roles, platform
+groups, and configured platform users. Database migrations are managed with
+Alembic; migration configuration is in [alembic.ini](alembic.ini).
+Platform user activation and group changes are auditable; the administration
+workflow is described in
+[Platform administration design](docs/platform_administration_design.md).
+
+To add the sample users, projects, catalog, and execution records to a local
+development database after applying migrations, run:
+
+```sh
+ENVIRONMENT=development python -m app.backend.bootstrap.demo_data
+```
+
+The seed is additive and idempotent. It does not remove existing records. It
+prints randomly generated passwords only when it creates the demo accounts;
+save those credentials from the first run if you need to sign in later.
+
+## Backend scope
+
+The API currently includes identity and platform-administration endpoints,
+client and project endpoints, and several test-catalog endpoints. Project
+membership and permission tables and test-execution models exist, but the API
+does not yet expose complete project membership/role management or test
+execution workflows. See the [architecture guide](docs/architecture.md) for
+details and known implementation issues.
+
+## Tests
+
+Run the backend regression tests with:
+
+```sh
+.venv/bin/python -m unittest discover -s app/tests -v
+```
