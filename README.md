@@ -1,13 +1,13 @@
-# TestArray backend
+# TestArray
 
-TestArray is a test-tracking application under development. The backend is a
-FastAPI service backed by PostgreSQL and SQLAlchemy. Its intended domain
-includes platform/user administration, projects, a versioned test catalog, and
-test execution.
+TestArray is a test-tracking application under development, with a web
+frontend, a FastAPI backend, a request logger, and PostgreSQL. It supports
+platform/user administration, projects, a versioned test catalog, and test
+execution.
 
 ## Documentation
 
-- [Backend architecture and domain model](docs/architecture.md) describes the
+- [Application architecture and domain model](docs/architecture.md) describes the
   application layers, API conventions, data model, and links to the current
   identity, security, project, catalog, and execution contracts.
 - [Backend API reference](docs/backend_api_reference.md) indexes the API
@@ -36,17 +36,35 @@ test execution.
   `/<API_V1_STR>/docs` and OpenAPI JSON at `/<API_V1_STR>/openapi.json`.
   `API_V1_STR` is set in the application environment.
 
-## Run locally
+## Run the application locally
 
 The complete development stack runs in Docker Compose: PostgreSQL, one-shot
 Alembic migration, backend API, request logger, and frontend. Docker Compose
 provides local-only development defaults; override credentials before using
 the stack beyond a local development machine.
 
-To override the local defaults, export `POSTGRES_PASSWORD`,
-`REQUEST_LOGGER_TOKEN`, and `SUPERUSER_PASSWORD` in the shell or define them
-in a root `.env` file read by Compose. The same logger token is passed to the
-backend and logger automatically.
+### Prepare the Compose environment
+
+Before starting the stack, create the root Compose environment file from the
+template:
+
+```sh
+cp .env.example .env
+```
+
+Edit `.env` and replace the placeholder values for `POSTGRES_PASSWORD`,
+`REQUEST_LOGGER_TOKEN`, and `SUPERUSER_PASSWORD` with distinct values. For
+example, generate a random value with `openssl rand -hex 32`. The logger token
+is passed to the backend and logger automatically. Compose reads this root
+`.env` file to substitute variables in `compose.yaml`; it is separate from
+the backend's `.env.development` file used for running the backend directly.
+Keep `.env` private and do not commit it.
+
+The template also sets the published backend port and upload directory. Change
+`BACKEND_PORT` if port 8002 is already in use, and set `UPLOADS_HOST_DIR` if
+you want attachment files stored outside the default `./uploads` directory.
+The first-human-admin bootstrap token is optional; configure it when you are
+ready to perform that one-time setup.
 
 For a first human platform administrator, generate a one-time
 `FIRST_ADMIN_BOOTSTRAP_TOKEN` (at least 32 characters) and provide it through
@@ -58,7 +76,7 @@ password or token in command arguments. Remove the token from the environment
 and restart the backend after successful bootstrap. A database marker prevents
 the CLI from completing a second time.
 
-From the project root:
+After preparing `.env`, start the application from the project root:
 
 ```sh
 docker compose up --build
@@ -92,11 +110,12 @@ To stop the stack, press Ctrl+C. To stop it in the background, use
 `docker compose down --volumes` removes the database volume, but does not
 remove host-stored uploads.
 
-The backend configuration is defined in [config.py](app/utils/config.py).
-For manual non-container development, copy
+Backend configuration is defined in [config.py](app/utils/config.py). For
+manual non-container development, copy
 [.env.development.example](.env.development.example) to `.env.development`,
 replace its placeholder credentials, and run the [backend](app/run.py) and
-[logger](app/logger_service.py) as separate processes.
+[logger](app/logger_service.py) as separate processes. This file configures
+those processes; it is not the Compose root `.env` file.
 
 The application lifespan seeds permission catalogs, project roles, platform
 groups, and configured platform users. Database migrations are managed with

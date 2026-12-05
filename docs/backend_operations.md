@@ -7,9 +7,18 @@ recommendation.
 
 ## Local Compose lifecycle
 
+Before starting Compose, copy the root [`.env.example`](../.env.example) to
+`.env` and replace its credential placeholders with unique random values.
+Compose reads `.env` for `${VARIABLE}` substitutions in `compose.yaml`. This
+is different from `.env.development`, which the backend loads when run
+directly; `.env.development.example` is the template for that non-container
+workflow. Do not commit the populated `.env` file.
+
 From the repository root:
 
 ```sh
+cp .env.example .env
+# Edit .env and replace credential placeholders.
 docker compose up --build
 ```
 
@@ -39,10 +48,10 @@ recreates migration, logger, backend, and frontend services. Both scripts use
 
 The backend loads `.env.development` when `ENVIRONMENT=development`, or
 `.env.<ENVIRONMENT>` otherwise. Existing process environment variables take
-precedence over values loaded from the file. Docker Compose also reads a root
-`.env` file for `${VARIABLE}` interpolation; that Compose file is distinct
-from the backend's environment-specific file. The repository provides
-`.env.development.example` as a local template.
+precedence over values loaded from the file. Docker Compose also reads the root `.env` file for `${VARIABLE}`
+interpolation. The root [`.env.example`](../.env.example) templates this
+Compose configuration. The repository's `.env.development.example` is instead
+a template for direct local backend and logger processes.
 
 The `Settings` model in [`app/utils/config.py`](../app/utils/config.py)
 defines application settings. Compose maps additional host-side variables
