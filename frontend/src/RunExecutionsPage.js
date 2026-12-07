@@ -27,7 +27,9 @@ import {
   VscHistory,
   VscInfo,
   VscSave,
+  VscDeviceCamera,
 } from 'react-icons/vsc';
+import html2canvas from 'html2canvas';
 
 const UNASSIGNED = 'unassigned';
 const ENVIRONMENT_FIELDS_STORAGE_KEY =
@@ -324,10 +326,10 @@ function formatExecutionDuration(seconds) {
     .join(':');
 }
 
-function CategoryStatusDistribution({ category, compact = false }) {
+function ExecutionStatusDistribution({ aggregate, label }) {
   return (
     <div className="run-category-status-groups">
-      {category.status_sets.map((statusSet) => {
+      {aggregate.status_sets.map((statusSet) => {
         const total = statusSet.statuses.reduce(
           (sum, status) => sum + status.execution_count,
           0,
@@ -352,36 +354,32 @@ function CategoryStatusDistribution({ category, compact = false }) {
               }%`,
           )
           .join(", ");
-        const tooltip = compact
-          ? `${category.category_name} · ${category.test_suite_name}. Status set ${statusSet.status_set_id}: ${distributionLabel}`
-          : `Status set ${statusSet.status_set_id}. ${distributionLabel}`;
+        const tooltip = `Status set ${statusSet.status_set_id}. ${distributionLabel}`;
 
         return (
           <div
-            className={`run-category-status-group${compact ? ' is-compact' : ''}`}
+            className="run-category-status-group"
             key={statusSet.status_set_id}
           >
             <div
               className="run-category-status-distribution"
               role="img"
-              aria-label={`Status distribution for category ${category.category_name}, set ${statusSet.status_set_id}: ${distributionLabel}`}
+              aria-label={`Status distribution for ${label}, set ${statusSet.status_set_id}: ${distributionLabel}`}
               title={tooltip}
             >
               {statusSet.statuses.map((status) => (
                 <span
                   key={status.status_id ?? "unclassified"}
-                  title={`${compact ? `${category.category_name} · ${category.test_suite_name}. ` : ''}${status.status_name}: ${status.execution_count} (${total > 0 ? Math.round((status.execution_count / total) * 100) : 0}%)`}
+                  title={`${status.status_name}: ${status.execution_count} (${total > 0 ? Math.round((status.execution_count / total) * 100) : 0}%)`}
                   style={{
                     width: `${total > 0 ? (status.execution_count / total) * 100 : 0}%`,
                     backgroundColor: status.background_color || "#c8cdd1",
                   }}
                 />
               ))}
-              {!compact && (
-                <strong className="run-category-status-leading">
-                  {leadingStatus.status_name} · {leadingPercentage}%
-                </strong>
-              )}
+              <strong className="run-category-status-leading">
+                {leadingStatus.status_name} · {leadingPercentage}%
+              </strong>
             </div>
           </div>
         );
@@ -462,15 +460,6 @@ function ExecutionDetailsDialog({
       );
       footer.style.setProperty('--footer-label-width', `${160 * progress}px`);
       footer.style.setProperty(
-        '--footer-height',
-        `${28 + 18 * progress}px`,
-      );
-      footer.style.setProperty('--footer-gap', `${4 + 4 * progress}px`);
-      footer.style.setProperty(
-        '--footer-padding',
-        `${3 + 9 * progress}px`,
-      );
-      footer.style.setProperty(
         '--footer-button-height',
         `${28 + 12 * progress}px`,
       );
@@ -492,7 +481,7 @@ function ExecutionDetailsDialog({
     return () => {
       content?.removeEventListener('scroll', updateFooterProgress);
     };
-  }, []);
+  }, [loading]);
 
   useEffect(() => {
     if (!executionSaved) {
@@ -870,7 +859,7 @@ function ExecutionDetailsDialog({
           'Set a status and enter an actual result before completing this execution.',
         );
       }
-      const saved = details.running ? await saveExecution() : details;
+      const saved = await saveExecution();
       const responses = await api.post(
         `/executions/${details.id}/complete`,
         {},
@@ -1151,12 +1140,21 @@ function ExecutionDetailsDialog({
                 )}
               </div>
               <p>
-                {details.test_suite_name ||
-                  version?.test_suite_name ||
-                  execution.test_suite_name ||
-                  'UNKNOWN TEST SUITE'}
-                {' · '}
-                {version?.category_name || 'UNKNOWN CATEGORY'}
+                <span className="run-execution-dot-pair-primary">
+                  {details.test_suite_name ||
+                    version?.test_suite_name ||
+                    execution.test_suite_name ||
+                    'UNKNOWN TEST SUITE'}
+                </span>
+                <span
+                  className="run-execution-dot-pair-separator"
+                  aria-hidden="true"
+                >
+                  {' · '}
+                </span>
+                <span className="run-execution-dot-pair-secondary">
+                  {version?.category_name || 'UNKNOWN CATEGORY'}
+                </span>
               </p>
             </div>
             <button type="button" aria-label="Close execution details" disabled={saving} onClick={onClose}>
@@ -1664,8 +1662,13 @@ function RunExecutionsPage({ currentUser }) {
   const [run, setRun] = useState(null);
   const [project, setProject] = useState(null);
   const [runAnalytics, setRunAnalytics] = useState(null);
+  const [runEnvironmentAnalytics, setRunEnvironmentAnalytics] = useState(null);
   const [runAnalyticsLoading, setRunAnalyticsLoading] = useState(true);
   const [runAnalyticsError, setRunAnalyticsError] = useState('');
+  const [runEnvironmentAnalyticsLoading, setRunEnvironmentAnalyticsLoading] =
+    useState(true);
+  const [runEnvironmentAnalyticsError, setRunEnvironmentAnalyticsError] =
+    useState('');
   const [runAnalyticsRetryKey, setRunAnalyticsRetryKey] = useState(0);
   const [categoryAggregationsOpen, setCategoryAggregationsOpen] =
     useState(false);
@@ -1694,6 +1697,9 @@ function RunExecutionsPage({ currentUser }) {
   const [environmentPreferencesOpen, setEnvironmentPreferencesOpen] =
     useState(false);
   const [preferencesError, setPreferencesError] = useState('');
+  const [headerScreenshotBusy, setHeaderScreenshotBusy] = useState(false);
+  const [headerScreenshotCopied, setHeaderScreenshotCopied] = useState(false);
+  const [headerScreenshotError, setHeaderScreenshotError] = useState('');
   const runHeaderRef = useRef(null);
   const runHeaderSlotRef = useRef(null);
   const runHeaderElementRef = useRef(null);
@@ -1701,6 +1707,17 @@ function RunExecutionsPage({ currentUser }) {
   const runCompactHeaderRef = useRef(null);
   const closePreferences = useCallback(() => setPreferencesOpen(false), []);
   useClickOutside(runHeaderRef, preferencesOpen, closePreferences);
+
+  useEffect(() => {
+    if (!headerScreenshotCopied) {
+      return undefined;
+    }
+    const timeoutId = window.setTimeout(
+      () => setHeaderScreenshotCopied(false),
+      5000,
+    );
+    return () => window.clearTimeout(timeoutId);
+  }, [headerScreenshotCopied]);
 
   useLayoutEffect(() => {
     const slot = runHeaderSlotRef.current;
@@ -1933,6 +1950,47 @@ function RunExecutionsPage({ currentUser }) {
     };
   }, [runId, runAnalyticsRetryKey]);
 
+  useEffect(() => {
+    let active = true;
+    if (!Number.isInteger(runId) || runId <= 0) {
+      setRunEnvironmentAnalyticsError('The selected run is invalid.');
+      setRunEnvironmentAnalyticsLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    setRunEnvironmentAnalytics(null);
+    setRunEnvironmentAnalyticsError('');
+    setRunEnvironmentAnalyticsLoading(true);
+    api
+      .post(`/analytics/runs/${runId}/environments/query`, {})
+      .then((response) => {
+        if (!Array.isArray(response) || response.length === 0) {
+          throw new Error('Run environment analytics returned an invalid response.');
+        }
+        if (active) {
+          setRunEnvironmentAnalytics(response[0]);
+        }
+      })
+      .catch((requestError) => {
+        if (active) {
+          setRunEnvironmentAnalyticsError(
+            requestError.message || 'Unable to load run environment analytics.',
+          );
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setRunEnvironmentAnalyticsLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [runId, runAnalyticsRetryKey]);
+
   const executions = useMemo(() => run?.executions || [], [run]);
   const environmentRegex = useMemo(
     () => compileRegex(environmentSearch),
@@ -1992,6 +2050,56 @@ function RunExecutionsPage({ currentUser }) {
         }),
       );
   }, [executions]);
+  const environmentAggregateGroups = useMemo(() => {
+    const groups = new Map();
+    (runEnvironmentAnalytics?.environments || []).forEach((aggregate) => {
+      const shapeKey =
+        aggregate.environment_shape_id === null
+          ? 'none'
+          : String(aggregate.environment_shape_id);
+      if (!groups.has(shapeKey)) {
+        const shape = environmentShapeOptions.find(
+          (option) => option.key === shapeKey,
+        );
+        groups.set(shapeKey, {
+          key: shapeKey,
+          label: shape?.label || (
+            shapeKey === 'none' ? 'NO ENVIRONMENT SHAPE' : `SHAPE #${shapeKey}`
+          ),
+          fields:
+            shape?.fields ||
+            [...new Set(
+              (runEnvironmentAnalytics?.environments || [])
+                .filter(
+                  (item) =>
+                    (item.environment_shape_id === null
+                      ? 'none'
+                      : String(item.environment_shape_id)) === shapeKey,
+                )
+                .flatMap((item) => Object.keys(item.environment || {})),
+            )].sort((left, right) =>
+              left.localeCompare(right, undefined, { sensitivity: 'base' }),
+            ),
+          environments: [],
+        });
+      }
+      groups.get(shapeKey).environments.push(aggregate);
+    });
+
+    return [...groups.values()].map((group) => {
+      const hiddenFields = new Set(
+        hiddenFieldsForShape(hiddenEnvironmentFields, group.key),
+      );
+      return {
+        ...group,
+        fields: group.fields.filter((field) => !hiddenFields.has(field)),
+      };
+    });
+  }, [
+    environmentShapeOptions,
+    hiddenEnvironmentFields,
+    runEnvironmentAnalytics,
+  ]);
   const environmentGroups = useMemo(() => {
     const groups = new Map();
     executions.forEach((execution) => {
@@ -2483,6 +2591,61 @@ function RunExecutionsPage({ currentUser }) {
     const shouldOpen = !categoryAggregationsOpen;
     setCategoryAggregationsOpen(shouldOpen);
   };
+  const copyHeaderScreenshot = async () => {
+    const header = runHeaderContentRef.current;
+    if (!header) {
+      setHeaderScreenshotError('The execution header is not available.');
+      return;
+    }
+    if (
+      typeof navigator.clipboard?.write !== 'function' ||
+      typeof ClipboardItem === 'undefined'
+    ) {
+      setHeaderScreenshotError(
+        'This browser does not support copying images to the clipboard.',
+      );
+      return;
+    }
+
+    setHeaderScreenshotBusy(true);
+    setHeaderScreenshotCopied(false);
+    setHeaderScreenshotError('');
+    try {
+      const canvas = await html2canvas(header, {
+        backgroundColor: '#ffffff',
+        scale: window.devicePixelRatio || 1,
+        useCORS: true,
+        ignoreElements: (element) =>
+          element.matches(
+            'button, .run-execution-breadcrumb-row, ' +
+              '.run-execution-heading-actions, .run-execution-bulk-toolbar',
+          ),
+      });
+      const image = await new Promise((resolve, reject) => {
+        canvas.toBlob((blob) => {
+          if (blob) {
+            resolve(blob);
+          } else {
+            reject(new Error('The browser could not create a PNG image.'));
+          }
+        }, 'image/png');
+      });
+      await navigator.clipboard.write([
+        new ClipboardItem({ 'image/png': image }),
+      ]);
+      setHeaderScreenshotCopied(true);
+    } catch (screenshotError) {
+      const message =
+        screenshotError instanceof Error
+          ? screenshotError.message
+          : String(screenshotError);
+      setHeaderScreenshotError(
+        `Could not copy the header screenshot: ${message}`,
+      );
+    } finally {
+      setHeaderScreenshotBusy(false);
+    }
+  };
 
   return (
     <main className="dashboard-container run-executions-page">
@@ -2525,12 +2688,53 @@ function RunExecutionsPage({ currentUser }) {
         <header className="dashboard-heading">
         <div>
           <h2 className="run-execution-title">
-            <span>{run?.name || 'RUN EXECUTIONS'}</span>
-            <span aria-hidden="true">·</span>
-            <span>{project?.name || 'PROJECT'}</span>
+            <span className="run-execution-dot-pair-primary">
+              {run?.name || 'RUN EXECUTIONS'}
+            </span>
+            <span
+              className="run-execution-dot-pair-separator"
+              aria-hidden="true"
+            >
+              ·
+            </span>
+            <span className="run-execution-dot-pair-secondary">
+              {project?.name || 'PROJECT'}
+            </span>
           </h2>
           </div>
           <div className="run-execution-heading-actions">
+            <div className="run-execution-copy-header-control">
+              <button
+                className="run-execution-copy-header"
+                type="button"
+                aria-label={
+                  headerScreenshotBusy
+                    ? 'Creating header screenshot'
+                    : 'Copy header screenshot to clipboard'
+                }
+                disabled={headerScreenshotBusy}
+                onClick={copyHeaderScreenshot}
+              >
+                <VscDeviceCamera aria-hidden="true" />
+                {headerScreenshotCopied && (
+                  <span
+                    className="run-execution-copy-header-success"
+                    role="status"
+                    aria-label="Copied to clipboard"
+                  >
+                    <VscCheck aria-hidden="true" />
+                  </span>
+                )}
+              </button>
+              {headerScreenshotError && (
+                <span
+                  className="run-execution-copy-header-error"
+                  role="alert"
+                >
+                  {headerScreenshotError}
+                </span>
+              )}
+            </div>
             <button
               className="run-execution-assignee-toggle"
               type="button"
@@ -2748,6 +2952,9 @@ function RunExecutionsPage({ currentUser }) {
               </div>
               {categoryAggregationsOpen && (
                 <div id="run-execution-category-aggregations">
+                  <h4 className="run-execution-analytics-subheading">
+                    BY CATEGORY
+                  </h4>
                   {runAnalyticsLoading && !runAnalytics && (
                     <p className="run-execution-analytics-message">
                       LOADING CATEGORY AGGREGATIONS
@@ -2782,16 +2989,23 @@ function RunExecutionsPage({ currentUser }) {
                             <strong
                               title={`${category.category_name} · ${category.test_suite_name}`}
                             >
-                              <span>{category.category_name}</span>
+                              <span className="run-execution-dot-pair-primary">
+                                {category.category_name}
+                              </span>
                               <small aria-hidden="true">·</small>
-                              <span>{category.test_suite_name}</span>
+                              <span className="run-execution-dot-pair-secondary">
+                                {category.test_suite_name}
+                              </span>
                             </strong>
                           </div>
                           <span className="run-category-completion-count">
                             {category.done_execution_count}/
                             {category.all_execution_count}
                           </span>
-                          <CategoryStatusDistribution category={category} />
+                          <ExecutionStatusDistribution
+                            aggregate={category}
+                            label={`category ${category.category_name}, suite ${category.test_suite_name}`}
+                          />
                         </article>
                       ))}
                     </div>
@@ -2801,6 +3015,144 @@ function RunExecutionsPage({ currentUser }) {
                     runAnalytics?.categories.length === 0 && (
                       <p className="run-execution-analytics-message">
                         No categorized executions in this run.
+                      </p>
+                    )}
+
+                  <h4 className="run-execution-analytics-subheading">
+                    BY ENVIRONMENT
+                  </h4>
+                  {runEnvironmentAnalyticsLoading &&
+                    !runEnvironmentAnalytics && (
+                      <p className="run-execution-analytics-message">
+                        LOADING ENVIRONMENT AGGREGATIONS
+                      </p>
+                    )}
+                  {runEnvironmentAnalyticsError && (
+                    <div className="run-execution-analytics-error" role="alert">
+                      <span>{runEnvironmentAnalyticsError}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRunAnalyticsRetryKey((current) => current + 1)
+                        }
+                      >
+                        RETRY
+                      </button>
+                    </div>
+                  )}
+                  {runEnvironmentAnalytics &&
+                    runEnvironmentAnalytics.environments.length > 0 && (
+                      <div className="run-execution-environment-tables">
+                        {environmentAggregateGroups.map((group) => (
+                          <section
+                            className="run-execution-environment-group"
+                            aria-label={group.label}
+                            key={group.key}
+                          >
+                            <h5>{group.label}</h5>
+                            <div className="run-execution-environment-table-scroll">
+                              <table className="run-execution-environment-table">
+                                <thead>
+                                  <tr>
+                                    {group.fields.map((field) => (
+                                      <th
+                                        className="run-environment-value-column"
+                                        scope="col"
+                                        key={field}
+                                      >
+                                        {field}
+                                      </th>
+                                    ))}
+                                    {group.fields.length === 0 && (
+                                      <th scope="col">ENVIRONMENT</th>
+                                    )}
+                                    <th scope="col">DONE</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {group.environments.map((environment) => {
+                                    const donePercentage =
+                                      environment.all_execution_count > 0
+                                        ? Math.round(
+                                            (environment.done_execution_count /
+                                              environment.all_execution_count) *
+                                              100,
+                                          )
+                                        : 0;
+                                    return (
+                                      <tr
+                                        key={`${environment.environment_shape_id}-${JSON.stringify(
+                                          stableValue(environment.environment),
+                                        )}`}
+                                      >
+                                        {group.fields.length > 0 ? (
+                                          group.fields.map((field) => (
+                                            <td
+                                              className="run-environment-value-column"
+                                              key={field}
+                                              title={
+                                                environment.environment?.[field] ===
+                                                undefined
+                                                  ? ''
+                                                  : formatEnvironmentValue(
+                                                      environment.environment[field],
+                                                    )
+                                              }
+                                            >
+                                              {environment.environment?.[field] ===
+                                              undefined
+                                                ? '—'
+                                                : formatEnvironmentValue(
+                                                    environment.environment[field],
+                                                  )}
+                                            </td>
+                                          ))
+                                        ) : (
+                                          <td>
+                                            {environmentLabel(
+                                              environment.environment,
+                                              new Set(
+                                                hiddenFieldsForShape(
+                                                  hiddenEnvironmentFields,
+                                                  group.key,
+                                                ),
+                                              ),
+                                            )}
+                                          </td>
+                                        )}
+                                        <td>
+                                          <div
+                                            className="run-execution-environment-done-track"
+                                            role="progressbar"
+                                            aria-label={`${environment.done_execution_count} of ${environment.all_execution_count} executions done`}
+                                            aria-valuemin={0}
+                                            aria-valuemax={100}
+                                            aria-valuenow={donePercentage}
+                                            title={`${environment.done_execution_count}/${environment.all_execution_count} done`}
+                                          >
+                                            <span
+                                              style={{
+                                                width: `${donePercentage}%`,
+                                              }}
+                                            />
+                                            <strong>{donePercentage}%</strong>
+                                          </div>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          </section>
+                        ))}
+                      </div>
+                    )}
+                  {!runEnvironmentAnalyticsLoading &&
+                    !runEnvironmentAnalyticsError &&
+                    runEnvironmentAnalytics?.environments.length === 0 && (
+                      <p className="run-execution-analytics-message">
+                        No environments in this run.
                       </p>
                     )}
                 </div>
@@ -2874,27 +3226,6 @@ function RunExecutionsPage({ currentUser }) {
               </div>
               <strong>{completionPercentage}%</strong>
             </div>
-            {categoryAggregationsOpen && (
-              <div
-                className="run-execution-compact-categories"
-                role="list"
-                aria-label="Category status progress"
-              >
-                {runAnalytics?.categories.map((category) => (
-                  <div
-                    className="run-execution-compact-category"
-                    role="listitem"
-                    key={`${category.test_suite_id}-${category.category_id}`}
-                    title={`${category.category_name} · ${category.test_suite_name}`}
-                  >
-                    <CategoryStatusDistribution
-                      category={category}
-                      compact
-                    />
-                  </div>
-                ))}
-              </div>
-            )}
             <button
               className="run-execution-compact-action"
               type="button"
