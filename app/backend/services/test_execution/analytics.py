@@ -1,117 +1,712 @@
-import json
-from collections import defaultdict
-from dataclasses import dataclass, field
+from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from typing import Any
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import TextClause
 
 from app.backend.library.permissions_library import ProjectPermission
 from app.backend.schemas.test_execution.analytics import (
     CategoryExecutionAggregateResponse,
+    EnvironmentExecutionAggregateResponse,
     ExecutionStatusCountResponse,
     ExecutionStatusSetCountResponse,
     ExecutionTimingCoverageResponse,
-    EnvironmentExecutionAggregateResponse,
     ProjectRunUserAggregateResponse,
     RunCategoryAggregateResponse,
     RunEnvironmentAggregateResponse,
     UserRunExecutionAggregateResponse,
 )
-from app.backend.services.test_catalog.visibility_queries import (
-    visible_categories_query,
-)
 from app.backend.services.utils.project_permissions import (
     ProjectPermissionDenied,
     ProjectPermissionQueries,
 )
-from app.database.model.identity.users import Users
-from app.database.model.test_catalog.categories import Categories
-from app.database.model.test_catalog.statuses import Statuses
-from app.database.model.test_catalog.test_case_versions import TestCaseVersions
-from app.database.model.test_catalog.test_cases import TestCases
-from app.database.model.test_catalog.test_suites import TestSuites
-from app.database.model.test_execution.executions import Executions
-from app.database.model.test_execution.execution_revisions import (
-    ExecutionRevisions,
+
+
+_RUN_ANALYTICS_CTES = """
+WITH readable_projects AS (
+    SELECT DISTINCT pm.project_id
+    FROM project_members pm
+    JOIN project_roles pr ON pr.id = pm.role_id
+    JOIN project_role_permissions prp ON prp.role_id = pr.id
+    JOIN project_permissions pp ON pp.id = prp.permission_id
+    WHERE pm.user_id = :user_id
+      AND pp.code = :project_permission_code
+),
+readable_catalog_projects AS (
+    SELECT DISTINCT pm.project_id
+    FROM project_members pm
+    JOIN project_roles pr ON pr.id = pm.role_id
+    JOIN project_role_permissions prp ON prp.role_id = pr.id
+    JOIN project_permissions pp ON pp.id = prp.permission_id
+    WHERE pm.user_id = :user_id
+      AND pp.code = :catalog_permission_code
+),
+visible_categories AS (
+    SELECT c.id AS category_id
+    FROM categories c
+    JOIN test_suites ts ON ts.id = c.test_suite_id
+    WHERE ts.active
+      AND (
+          ts.project_id IS NULL
+          OR ts.project_id IN (
+              SELECT project_id FROM readable_catalog_projects
+          )
+      )
+),
+selected_runs AS (
+    SELECT id AS run_id, project_id, name AS run_name, started_at, done_at
+    FROM runs
+    WHERE project_id IN (SELECT project_id FROM readable_projects)
+      AND (CAST(:project_id AS INTEGER) IS NULL
+           OR project_id = CAST(:project_id AS INTEGER))
+      AND (CAST(:run_id AS INTEGER) IS NULL
+           OR id = CAST(:run_id AS INTEGER))
+),
+run_executions AS (
+    SELECT
+        r.run_id,
+        r.project_id,
+        r.run_name,
+        r.started_at AS run_started_at,
+        r.done_at AS run_done_at,
+        e.id AS execution_id,
+        v.status_set_id,
+        v.environment_shape_id,
+        c.id AS category_id,
+        c.name AS category_name,
+        ts.id AS suite_id,
+        ts.name AS suite_name
+    FROM selected_runs r
+    LEFT JOIN executions e ON e.run_id = r.run_id
+    LEFT JOIN test_case_versions v ON v.id = e.test_case_version_id
+    LEFT JOIN test_cases tc ON tc.id = v.test_case_id
+    LEFT JOIN categories c ON c.id = tc.category_id
+    LEFT JOIN test_suites ts ON ts.id = c.test_suite_id
+),
+revision_rows AS (
+    SELECT
+        b.*,
+        er.revision_number,
+        er.action,
+        er.created_at AS revision_created_at,
+        er.running,
+        er.started_at,
+        er.completed_at,
+        er.status_id,
+        er.assigned_to,
+        er.environment,
+        lag(er.running) OVER (
+            PARTITION BY b.run_id, b.execution_id
+            ORDER BY er.revision_number
+        ) AS previous_running,
+        max(CASE WHEN er.started_at IS NOT NULL THEN 1 ELSE 0 END) OVER (
+            PARTITION BY b.run_id, b.execution_id
+            ORDER BY er.revision_number
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS started_before,
+        row_number() OVER (
+            PARTITION BY b.run_id, b.execution_id
+            ORDER BY er.revision_number DESC
+        ) AS latest_rank
+    FROM run_executions b
+    LEFT JOIN execution_revisions er ON er.execution_id = b.execution_id
+),
+transition_rows AS (
+    SELECT
+        r.*,
+        CASE
+            WHEN revision_number IS NOT NULL
+             AND running
+             AND NOT coalesce(previous_running, false)
+            THEN 1 ELSE 0
+        END AS starts_active_interval,
+        CASE
+            WHEN revision_number IS NOT NULL
+             AND coalesce(previous_running, false)
+             AND NOT running
+            THEN 1 ELSE 0
+        END AS ends_active_interval,
+        CASE
+            WHEN revision_number IS NOT NULL
+             AND running
+             AND NOT coalesce(previous_running, false)
+            THEN CASE
+                WHEN coalesce(started_before, 0) = 0 THEN started_at
+                ELSE revision_created_at
+            END
+        END AS active_interval_start,
+        CASE
+            WHEN revision_number IS NOT NULL
+             AND coalesce(previous_running, false)
+             AND NOT running
+            THEN CASE
+                WHEN action = 'completed' AND completed_at IS NOT NULL
+                THEN completed_at
+                ELSE revision_created_at
+            END
+        END AS active_interval_end,
+        sum(
+            CASE
+                WHEN revision_number IS NOT NULL
+                 AND running
+                 AND NOT coalesce(previous_running, false)
+                THEN 1 ELSE 0
+            END
+        ) OVER (
+            PARTITION BY run_id, execution_id
+            ORDER BY revision_number
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS active_interval_group
+    FROM revision_rows r
+),
+revision_facts AS (
+    SELECT
+        run_id,
+        execution_id,
+        count(revision_number) AS revision_count,
+        bool_or(started_at IS NOT NULL OR running) AS has_started_or_running,
+        bool_or(
+            starts_active_interval = 1
+            AND active_interval_start IS NULL
+        ) AS has_invalid_interval_start,
+        bool_or(
+            revision_number = 1
+            AND action = 'legacy_snapshot'
+            AND started_at IS NOT NULL
+        ) AS has_legacy_started_snapshot,
+        bool_or(latest_rank = 1 AND running) AS latest_running
+    FROM transition_rows
+    WHERE execution_id IS NOT NULL
+    GROUP BY run_id, execution_id
+),
+latest_revisions AS (
+    SELECT *
+    FROM revision_rows
+    WHERE latest_rank = 1
+),
+execution_data AS (
+    SELECT
+        b.*,
+        coalesce(f.revision_count, 0) AS revision_count,
+        coalesce(f.latest_running, false) AS latest_running,
+        l.action AS latest_action,
+        l.completed_at AS latest_completed_at,
+        l.status_id AS latest_status_id,
+        l.assigned_to AS latest_assigned_to,
+        CASE
+            WHEN jsonb_typeof(l.environment) = 'null' THEN NULL
+            ELSE l.environment
+        END AS latest_environment,
+        CASE
+            WHEN coalesce(f.revision_count, 0) = 0 THEN false
+            WHEN b.run_started_at IS NULL
+            THEN NOT coalesce(f.has_started_or_running, false)
+            ELSE NOT coalesce(f.has_invalid_interval_start, false)
+             AND NOT coalesce(f.has_legacy_started_snapshot, false)
+        END AS timing_usable
+    FROM run_executions b
+    LEFT JOIN revision_facts f
+      ON f.run_id = b.run_id AND f.execution_id = b.execution_id
+    LEFT JOIN latest_revisions l
+      ON l.run_id = b.run_id AND l.execution_id = b.execution_id
+    WHERE b.execution_id IS NOT NULL
+),
+activity AS (
+    SELECT *
+    FROM execution_data
+    WHERE (
+        CAST(:completed_from AS DATE) IS NULL
+        AND CAST(:completed_to AS DATE) IS NULL
+    ) OR (
+        latest_completed_at IS NOT NULL
+        AND (
+            CAST(:completed_from AS DATE) IS NULL
+            OR timezone('UTC', latest_completed_at)::date
+                >= CAST(:completed_from AS DATE)
+        )
+        AND (
+            CAST(:completed_to AS DATE) IS NULL
+            OR timezone('UTC', latest_completed_at)::date
+                <= CAST(:completed_to AS DATE)
+        )
+    )
+),
+interval_groups AS (
+    SELECT
+        run_id,
+        execution_id,
+        active_interval_group,
+        min(active_interval_start) FILTER (
+            WHERE starts_active_interval = 1
+        ) AS interval_start,
+        max(active_interval_end) FILTER (
+            WHERE ends_active_interval = 1
+        ) AS interval_end
+    FROM transition_rows
+    WHERE execution_id IS NOT NULL
+      AND active_interval_group > 0
+    GROUP BY run_id, execution_id, active_interval_group
+),
+raw_intervals AS (
+    SELECT
+        d.run_id,
+        d.execution_id,
+        d.latest_assigned_to AS assigned_to,
+        greatest(g.interval_start, d.run_started_at) AS interval_start,
+        least(
+            coalesce(g.interval_end, coalesce(d.run_done_at, :query_time)),
+            coalesce(d.run_done_at, :query_time)
+        ) AS interval_end
+    FROM interval_groups g
+    JOIN execution_data d
+      ON d.run_id = g.run_id AND d.execution_id = g.execution_id
+    WHERE d.timing_usable
+      AND d.run_started_at IS NOT NULL
+      AND g.interval_start IS NOT NULL
+),
+clipped_intervals AS (
+    SELECT *
+    FROM raw_intervals
+    WHERE interval_end > interval_start
+),
+activity_intervals AS (
+    SELECT i.*
+    FROM clipped_intervals i
+    JOIN activity a
+      ON a.run_id = i.run_id AND a.execution_id = i.execution_id
+),
+activity_facts AS (
+    SELECT
+        run_id,
+        count(*) AS activity_count,
+        count(*) FILTER (WHERE latest_completed_at IS NOT NULL)
+            AS done_execution_count,
+        count(*) FILTER (WHERE timing_usable) AS usable_execution_count,
+        bool_or(
+            timing_usable
+            AND latest_running
+            AND run_done_at IS NULL
+        ) AS timing_provisional
+    FROM activity
+    GROUP BY run_id
+),
+run_effort AS (
+    SELECT
+        run_id,
+        sum(extract(epoch FROM interval_end - interval_start))
+            AS total_effort_seconds
+    FROM activity_intervals
+    GROUP BY run_id
+),
+ordered_run_intervals AS (
+    SELECT
+        i.*,
+        max(interval_end) OVER (
+            PARTITION BY run_id
+            ORDER BY interval_start, interval_end
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS previous_interval_end
+    FROM activity_intervals i
+),
+run_interval_islands AS (
+    SELECT
+        i.*,
+        sum(
+            CASE
+                WHEN previous_interval_end IS NULL
+                  OR interval_start > previous_interval_end
+                THEN 1 ELSE 0
+            END
+        ) OVER (
+            PARTITION BY run_id
+            ORDER BY interval_start, interval_end
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS island_id
+    FROM ordered_run_intervals i
+),
+merged_run_intervals AS (
+    SELECT run_id, island_id, min(interval_start) AS interval_start,
+           max(interval_end) AS interval_end
+    FROM run_interval_islands
+    GROUP BY run_id, island_id
+),
+run_span AS (
+    SELECT
+        run_id,
+        sum(extract(epoch FROM interval_end - interval_start))
+            AS run_span_seconds
+    FROM merged_run_intervals
+    GROUP BY run_id
+),
+run_timing AS (
+    SELECT
+        r.run_id,
+        r.project_id,
+        r.run_name,
+        coalesce(a.activity_count, 0) AS activity_count,
+        coalesce(a.done_execution_count, 0) AS done_execution_count,
+        coalesce(a.usable_execution_count, 0) AS usable_execution_count,
+        coalesce(a.timing_provisional, false) AS timing_provisional,
+        CASE
+            WHEN coalesce(a.activity_count, 0) = 0 THEN 0.0
+            WHEN coalesce(a.usable_execution_count, 0) = 0 THEN NULL
+            ELSE coalesce(s.run_span_seconds, 0.0)
+        END AS run_span_seconds,
+        CASE
+            WHEN coalesce(a.activity_count, 0) = 0 THEN 0.0
+            WHEN coalesce(a.usable_execution_count, 0) = 0 THEN NULL
+            ELSE coalesce(e.total_effort_seconds, 0.0)
+        END AS total_effort_seconds
+    FROM selected_runs r
+    LEFT JOIN activity_facts a ON a.run_id = r.run_id
+    LEFT JOIN run_effort e ON e.run_id = r.run_id
+    LEFT JOIN run_span s ON s.run_id = r.run_id
+),
+validation_errors AS (
+    SELECT
+        d.run_id,
+        min(d.execution_id) FILTER (
+            WHERE d.revision_count = 0
+        ) AS missing_revision_execution_id,
+        min(d.category_id) FILTER (
+            WHERE d.category_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM visible_categories vc
+                  WHERE vc.category_id = d.category_id
+              )
+        ) AS invisible_category_id,
+        min(d.execution_id) FILTER (
+            WHERE d.latest_status_id IS NOT NULL
+              AND (
+                  st.id IS NULL
+                  OR st.status_set_id <> d.status_set_id
+              )
+        ) AS invalid_status_execution_id,
+        min(d.execution_id) FILTER (
+            WHERE d.latest_environment IS NOT NULL
+              AND jsonb_typeof(d.latest_environment) <> 'object'
+        ) AS invalid_environment_execution_id
+    FROM execution_data d
+    LEFT JOIN statuses st ON st.id = d.latest_status_id
+    GROUP BY d.run_id
 )
-from app.database.model.test_execution.runs import Runs
+"""
 
-
-@dataclass
-class _ExecutionHistory:
-    execution_id: int
-    status_set_id: int
-    environment_shape_id: int | None
-    category: Categories
-    suite: TestSuites
-    revisions: list["_RevisionData"] = field(default_factory=list)
-
-    @property
-    def latest(self) -> "_RevisionData":
-        if not self.revisions:
-            raise RuntimeError(
-                f"Execution {self.execution_id} has no initial revision."
+_CATEGORY_OUTPUT_CTES = """
+, category_totals AS (
+    SELECT
+        d.run_id,
+        d.category_id,
+        d.category_name,
+        d.suite_id,
+        d.suite_name,
+        count(*) AS all_execution_count,
+        count(*) FILTER (
+            WHERE a.execution_id IS NOT NULL
+              AND d.latest_completed_at IS NOT NULL
+        ) AS done_execution_count
+    FROM execution_data d
+    LEFT JOIN activity a
+      ON a.run_id = d.run_id AND a.execution_id = d.execution_id
+    GROUP BY d.run_id, d.category_id, d.category_name, d.suite_id, d.suite_name
+),
+category_status_counts AS (
+    SELECT
+        d.run_id,
+        d.category_id,
+        d.status_set_id,
+        d.latest_status_id AS status_id,
+        coalesce(st.name, 'unclassified') AS status_name,
+        st.background_color,
+        count(*) AS execution_count
+    FROM execution_data d
+    LEFT JOIN statuses st ON st.id = d.latest_status_id
+    GROUP BY
+        d.run_id, d.category_id, d.status_set_id, d.latest_status_id,
+        st.name, st.background_color
+),
+category_status_set_json AS (
+    SELECT
+        run_id,
+        category_id,
+        status_set_id,
+        jsonb_agg(
+            jsonb_build_object(
+                'status_id', status_id,
+                'status_name', status_name,
+                'execution_count', execution_count,
+                'background_color', background_color
             )
-        return self.revisions[-1]
+            ORDER BY (status_id IS NULL), status_id
+        ) AS statuses
+    FROM category_status_counts
+    GROUP BY run_id, category_id, status_set_id
+),
+category_json_rows AS (
+    SELECT
+        t.*,
+        coalesce(
+            jsonb_agg(
+                jsonb_build_object(
+                    'status_set_id', s.status_set_id,
+                    'statuses', s.statuses
+                )
+                ORDER BY s.status_set_id
+            ),
+            '[]'::jsonb
+        ) AS status_sets
+    FROM category_totals t
+    LEFT JOIN category_status_set_json s
+      ON s.run_id = t.run_id AND s.category_id = t.category_id
+    GROUP BY
+        t.run_id, t.category_id, t.category_name, t.suite_id, t.suite_name,
+        t.all_execution_count, t.done_execution_count
+),
+category_output AS (
+    SELECT
+        run_id,
+        jsonb_agg(
+            jsonb_build_object(
+                'category_id', category_id,
+                'category_name', category_name,
+                'test_suite_id', suite_id,
+                'test_suite_name', suite_name,
+                'done_execution_count', done_execution_count,
+                'all_execution_count', all_execution_count,
+                'status_sets', status_sets
+            )
+            ORDER BY category_id
+        ) AS categories
+    FROM category_json_rows
+    GROUP BY run_id
+)
+"""
 
+_ENVIRONMENT_OUTPUT_CTES = """
+, environment_totals AS (
+    SELECT
+        d.run_id,
+        d.environment_shape_id,
+        d.latest_environment AS environment,
+        count(*) AS all_execution_count,
+        count(*) FILTER (
+            WHERE a.execution_id IS NOT NULL
+              AND d.latest_completed_at IS NOT NULL
+        ) AS done_execution_count
+    FROM execution_data d
+    LEFT JOIN activity a
+      ON a.run_id = d.run_id AND a.execution_id = d.execution_id
+    GROUP BY d.run_id, d.environment_shape_id, d.latest_environment
+),
+environment_status_counts AS (
+    SELECT
+        d.run_id,
+        d.environment_shape_id,
+        d.latest_environment AS environment,
+        d.status_set_id,
+        d.latest_status_id AS status_id,
+        coalesce(st.name, 'unclassified') AS status_name,
+        st.background_color,
+        count(*) AS execution_count
+    FROM execution_data d
+    LEFT JOIN statuses st ON st.id = d.latest_status_id
+    GROUP BY
+        d.run_id, d.environment_shape_id, d.latest_environment,
+        d.status_set_id, d.latest_status_id, st.name, st.background_color
+),
+environment_status_set_json AS (
+    SELECT
+        run_id,
+        environment_shape_id,
+        environment,
+        status_set_id,
+        jsonb_agg(
+            jsonb_build_object(
+                'status_id', status_id,
+                'status_name', status_name,
+                'execution_count', execution_count,
+                'background_color', background_color
+            )
+            ORDER BY (status_id IS NULL), status_id
+        ) AS statuses
+    FROM environment_status_counts
+    GROUP BY run_id, environment_shape_id, environment, status_set_id
+),
+environment_json_rows AS (
+    SELECT
+        t.*,
+        coalesce(
+            jsonb_agg(
+                jsonb_build_object(
+                    'status_set_id', s.status_set_id,
+                    'statuses', s.statuses
+                )
+                ORDER BY s.status_set_id
+            ),
+            '[]'::jsonb
+        ) AS status_sets
+    FROM environment_totals t
+    LEFT JOIN environment_status_set_json s
+      ON s.run_id = t.run_id
+     AND s.environment_shape_id IS NOT DISTINCT FROM t.environment_shape_id
+     AND s.environment IS NOT DISTINCT FROM t.environment
+    GROUP BY
+        t.run_id, t.environment_shape_id, t.environment,
+        t.all_execution_count, t.done_execution_count
+),
+environment_output AS (
+    SELECT
+        run_id,
+        jsonb_agg(
+            jsonb_build_object(
+                'environment_shape_id', environment_shape_id,
+                'environment', environment,
+                'done_execution_count', done_execution_count,
+                'all_execution_count', all_execution_count,
+                'status_sets', status_sets
+            )
+            ORDER BY
+                (environment_shape_id IS NOT NULL),
+                environment_shape_id,
+                coalesce(environment::text, 'null')
+        ) AS environments
+    FROM environment_json_rows
+    GROUP BY run_id
+)
+"""
 
-@dataclass
-class _RevisionData:
-    revision_number: int
-    action: str
-    created_at: datetime
-    running: bool
-    started_at: datetime | None
-    completed_at: datetime | None
-    status_id: int | None
-    assigned_to: int | None
-    environment: dict[str, Any] | None
-
-
-@dataclass
-class _StatusCount:
-    name: str
-    background_color: str | None
-    execution_count: int = 0
-
-
-@dataclass
-class _CategoryCounts:
-    category: Categories
-    suite: TestSuites
-    done_execution_count: int = 0
-    all_execution_count: int = 0
-    status_sets: dict[int, dict[int | None, _StatusCount]] = field(
-        default_factory=dict
-    )
-
-
-@dataclass
-class _EnvironmentCounts:
-    environment_shape_id: int | None
-    environment: dict[str, Any] | None
-    done_execution_count: int = 0
-    all_execution_count: int = 0
-    status_sets: dict[int, dict[int | None, _StatusCount]] = field(
-        default_factory=dict
-    )
-
-
-@dataclass
-class _UserCounts:
-    execution_count: int = 0
-    done_execution_count: int = 0
-    usable_execution_count: int = 0
-    intervals: list[tuple[datetime, datetime]] = field(default_factory=list)
-    provisional: bool = False
-
-
-@dataclass
-class _TimingResult:
-    usable: bool
-    intervals: list[tuple[datetime, datetime]]
-    provisional: bool
+_PROJECT_USER_OUTPUT_CTES = """
+, all_execution_counts AS (
+    SELECT run_id, count(*) AS all_execution_count
+    FROM execution_data
+    GROUP BY run_id
+),
+user_activity AS (
+    SELECT
+        a.run_id,
+        a.latest_assigned_to AS user_id,
+        u.first_name,
+        u.last_name,
+        count(*) AS execution_count,
+        count(*) FILTER (
+            WHERE a.latest_completed_at IS NOT NULL
+        ) AS done_execution_count,
+        count(*) FILTER (WHERE a.timing_usable) AS usable_execution_count,
+        bool_or(
+            a.timing_usable
+            AND a.latest_running
+            AND a.run_done_at IS NULL
+        ) AS timing_provisional
+    FROM activity a
+    JOIN users u ON u.id = a.latest_assigned_to
+    WHERE a.latest_assigned_to IS NOT NULL
+    GROUP BY a.run_id, a.latest_assigned_to, u.first_name, u.last_name
+),
+user_effort AS (
+    SELECT
+        run_id,
+        assigned_to AS user_id,
+        sum(extract(epoch FROM interval_end - interval_start))
+            AS total_effort_seconds
+    FROM activity_intervals
+    WHERE assigned_to IS NOT NULL
+    GROUP BY run_id, assigned_to
+),
+ordered_user_intervals AS (
+    SELECT
+        i.*,
+        max(interval_end) OVER (
+            PARTITION BY run_id, assigned_to
+            ORDER BY interval_start, interval_end
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS previous_interval_end
+    FROM activity_intervals i
+    WHERE assigned_to IS NOT NULL
+),
+user_interval_islands AS (
+    SELECT
+        i.*,
+        sum(
+            CASE
+                WHEN previous_interval_end IS NULL
+                  OR interval_start > previous_interval_end
+                THEN 1 ELSE 0
+            END
+        ) OVER (
+            PARTITION BY run_id, assigned_to
+            ORDER BY interval_start, interval_end
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS island_id
+    FROM ordered_user_intervals i
+),
+merged_user_intervals AS (
+    SELECT
+        run_id,
+        assigned_to AS user_id,
+        island_id,
+        min(interval_start) AS interval_start,
+        max(interval_end) AS interval_end
+    FROM user_interval_islands
+    GROUP BY run_id, assigned_to, island_id
+),
+user_span AS (
+    SELECT
+        run_id,
+        user_id,
+        sum(extract(epoch FROM interval_end - interval_start))
+            AS work_span_seconds
+    FROM merged_user_intervals
+    GROUP BY run_id, user_id
+),
+user_metrics AS (
+    SELECT
+        a.*,
+        CASE
+            WHEN a.usable_execution_count = 0 THEN NULL
+            ELSE coalesce(s.work_span_seconds, 0.0)
+        END AS work_span_seconds,
+        CASE
+            WHEN a.usable_execution_count = 0 THEN NULL
+            ELSE coalesce(e.total_effort_seconds, 0.0)
+        END AS total_effort_seconds,
+        CASE
+            WHEN a.usable_execution_count = a.execution_count THEN 'complete'
+            WHEN a.usable_execution_count = 0 THEN 'unavailable'
+            ELSE 'partial'
+        END AS coverage_state
+    FROM user_activity a
+    LEFT JOIN user_effort e
+      ON e.run_id = a.run_id AND e.user_id = a.user_id
+    LEFT JOIN user_span s
+      ON s.run_id = a.run_id AND s.user_id = a.user_id
+),
+users_output AS (
+    SELECT
+        run_id,
+        jsonb_agg(
+            jsonb_build_object(
+                'user_id', user_id,
+                'user_name', trim(concat(first_name, ' ', last_name)),
+                'done_execution_count', done_execution_count,
+                'work_span_seconds', work_span_seconds,
+                'total_effort_seconds', total_effort_seconds,
+                'timing_provisional', coalesce(timing_provisional, false),
+                'timing_coverage', jsonb_build_object(
+                    'execution_count', execution_count,
+                    'usable_execution_count', usable_execution_count,
+                    'complete', usable_execution_count = execution_count,
+                    'coverage_state', coverage_state
+                )
+            )
+            ORDER BY user_id
+        ) AS users
+    FROM user_metrics
+    GROUP BY run_id
+)
+"""
 
 
 class ExecutionAnalyticsService:
@@ -126,183 +721,52 @@ class ExecutionAnalyticsService:
         completed_from: date | None = None,
         completed_to: date | None = None,
     ) -> list[RunCategoryAggregateResponse]:
-        readable_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=user_id,
-            permission=ProjectPermission.TEST_EXECUTION_READ_SCOPED,
+        params = self._run_params(
+            user_id,
+            run_id=run_id,
+            completed_from=completed_from,
+            completed_to=completed_to,
         )
-        rows = self._execution_rows(
-            filters=(
-                Runs.id == run_id,
-                Runs.project_id.in_(readable_project_ids),
-            ),
-            order_by=(Executions.id, ExecutionRevisions.revision_number),
-        )
+        statement = _RUN_ANALYTICS_CTES + _CATEGORY_OUTPUT_CTES + """
+SELECT
+    t.*,
+    coalesce(c.categories, '[]'::jsonb) AS categories,
+    v.missing_revision_execution_id,
+    v.invisible_category_id,
+    v.invalid_status_execution_id
+FROM run_timing t
+LEFT JOIN category_output c ON c.run_id = t.run_id
+LEFT JOIN validation_errors v ON v.run_id = t.run_id
+ORDER BY t.run_id
+"""
+        rows = self.db.execute(self._statement(statement), params).mappings().all()
         if not rows:
-            raise ProjectPermissionDenied(
-                "Run does not exist or is not accessible."
-            )
-
-        run = rows[0][0]
-        histories = self._group_execution_histories(rows)
-        has_completion_range = (
-            completed_from is not None or completed_to is not None
-        )
-        activity_histories = [
-            history
-            for history in histories.values()
-            if not has_completion_range
-            or _completion_in_range(history, completed_from, completed_to)
-        ]
-        activity_history_ids = {
-            history.execution_id for history in activity_histories
-        }
-        category_ids = {history.category.id for history in histories.values()}
-        visible_category_ids = {
-            category_id
-            for (category_id,) in visible_categories_query(
-                self.db,
-                self.project_permission_queries,
-                user_id,
-            )
-            .filter(Categories.id.in_(category_ids))
-            .with_entities(Categories.id)
-            .all()
-        } if category_ids else set()
-        if category_ids != visible_category_ids:
-            raise ProjectPermissionDenied(
-                "Run does not exist or is not accessible."
-            )
-
-        status_ids = {
-            history.latest.status_id
-            for history in histories.values()
-            if history.latest.status_id is not None
-        }
-        statuses_by_id = {
-            status.id: status
-            for status in self.db.query(Statuses)
-            .filter(Statuses.id.in_(status_ids))
-            .all()
-        } if status_ids else {}
-
-        counts_by_category: dict[int, _CategoryCounts] = {}
-        all_execution_intervals: list[tuple[datetime, datetime]] = []
-        usable_run_execution_count = 0
-        provisional_run_timing = False
-        query_time = datetime.now(timezone.utc)
-
-        for history in histories.values():
-            latest = history.latest
-            if latest.status_id is not None:
-                status = statuses_by_id.get(latest.status_id)
-                if status is None or status.status_set_id != history.status_set_id:
-                    raise RuntimeError(
-                        "Execution revision status does not belong to its "
-                        f"test-case version status set (execution {history.execution_id})."
-                    )
-
-            category = counts_by_category.setdefault(
-                history.category.id,
-                _CategoryCounts(
-                    category=history.category,
-                    suite=history.suite,
-                ),
-            )
-            category.all_execution_count += 1
-            if (
-                history.latest.completed_at is not None
-                and history.execution_id in activity_history_ids
-            ):
-                category.done_execution_count += 1
-            status_counts = category.status_sets.setdefault(
-                history.status_set_id,
-                {},
-            )
-            status_id = latest.status_id
-            status_name = (
-                statuses_by_id[status_id].name
-                if status_id is not None
-                else "unclassified"
-            )
-            status_color = (
-                statuses_by_id[status_id].background_color
-                if status_id is not None
-                else None
-            )
-            status_count = status_counts.setdefault(
-                status_id,
-                _StatusCount(
-                    name=status_name,
-                    background_color=status_color,
-                ),
-            )
-            status_count.execution_count += 1
-
-        for history in activity_histories:
-            timing = _execution_timing(history, run, query_time)
-            if timing.usable:
-                usable_run_execution_count += 1
-                all_execution_intervals.extend(timing.intervals)
-                provisional_run_timing = (
-                    provisional_run_timing or timing.provisional
-                )
-
-        timing_coverage = _timing_coverage(
-            len(activity_histories),
-            usable_run_execution_count,
-        )
-        run_span, total_effort = _aggregate_durations(
-            all_execution_intervals,
-            len(activity_histories),
-            usable_run_execution_count,
-        )
-
-        categories = []
-        for category_id, counts in sorted(counts_by_category.items()):
-            status_sets = []
-            for status_set_id, status_counts in sorted(counts.status_sets.items()):
-                status_set_counts = [
-                    ExecutionStatusCountResponse(
-                        status_id=status_id,
-                        status_name=status_count.name,
-                        execution_count=status_count.execution_count,
-                        background_color=status_count.background_color,
-                    )
-                    for status_id, status_count in sorted(
-                        status_counts.items(),
-                        key=lambda item: (
-                            item[0] is None,
-                            item[0] if item[0] is not None else 0,
-                        ),
-                    )
-                ]
-                status_sets.append(
-                    ExecutionStatusSetCountResponse(
-                        status_set_id=status_set_id,
-                        statuses=status_set_counts,
-                    )
-                )
-            categories.append(
-                CategoryExecutionAggregateResponse(
-                    category_id=category_id,
-                    category_name=counts.category.name,
-                    test_suite_id=counts.suite.id,
-                    test_suite_name=counts.suite.name,
-                    done_execution_count=counts.done_execution_count,
-                    all_execution_count=counts.all_execution_count,
-                    status_sets=status_sets,
-                )
-            )
-
+            raise ProjectPermissionDenied("Run does not exist or is not accessible.")
+        row = rows[0]
+        self._validate_run(row)
         return [
             RunCategoryAggregateResponse(
-                run_id=run.id,
-                run_name=run.name,
-                run_span_seconds=run_span,
-                total_effort_seconds=total_effort,
-                timing_provisional=provisional_run_timing,
-                timing_coverage=timing_coverage,
-                categories=categories,
+                run_id=row["run_id"],
+                run_name=row["run_name"],
+                run_span_seconds=row["run_span_seconds"],
+                total_effort_seconds=row["total_effort_seconds"],
+                timing_provisional=row["timing_provisional"],
+                timing_coverage=self._coverage(
+                    row["activity_count"],
+                    row["usable_execution_count"],
+                ),
+                categories=[
+                    CategoryExecutionAggregateResponse(
+                        category_id=category["category_id"],
+                        category_name=category["category_name"],
+                        test_suite_id=category["test_suite_id"],
+                        test_suite_name=category["test_suite_name"],
+                        done_execution_count=category["done_execution_count"],
+                        all_execution_count=category["all_execution_count"],
+                        status_sets=self._status_sets(category["status_sets"]),
+                    )
+                    for category in row["categories"]
+                ],
             )
         ]
 
@@ -313,180 +777,53 @@ class ExecutionAnalyticsService:
         completed_from: date | None = None,
         completed_to: date | None = None,
     ) -> list[RunEnvironmentAggregateResponse]:
-        readable_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=user_id,
-            permission=ProjectPermission.TEST_EXECUTION_READ_SCOPED,
+        params = self._run_params(
+            user_id,
+            run_id=run_id,
+            completed_from=completed_from,
+            completed_to=completed_to,
         )
-        rows = self._execution_rows(
-            filters=(
-                Runs.id == run_id,
-                Runs.project_id.in_(readable_project_ids),
-            ),
-            order_by=(Executions.id, ExecutionRevisions.revision_number),
-            include_environment=True,
-        )
+        statement = _RUN_ANALYTICS_CTES + _ENVIRONMENT_OUTPUT_CTES + """
+SELECT
+    t.*,
+    coalesce(e.environments, '[]'::jsonb) AS environments,
+    v.missing_revision_execution_id,
+    v.invisible_category_id,
+    v.invalid_status_execution_id,
+    v.invalid_environment_execution_id
+FROM run_timing t
+LEFT JOIN environment_output e ON e.run_id = t.run_id
+LEFT JOIN validation_errors v ON v.run_id = t.run_id
+ORDER BY t.run_id
+"""
+        rows = self.db.execute(self._statement(statement), params).mappings().all()
         if not rows:
-            raise ProjectPermissionDenied(
-                "Run does not exist or is not accessible."
-            )
-
-        run = rows[0][0]
-        histories = self._group_execution_histories(
-            rows,
-            include_environment=True,
-        )
-        category_ids = {history.category.id for history in histories.values()}
-        visible_category_ids = {
-            category_id
-            for (category_id,) in visible_categories_query(
-                self.db,
-                self.project_permission_queries,
-                user_id,
-            )
-            .filter(Categories.id.in_(category_ids))
-            .with_entities(Categories.id)
-            .all()
-        } if category_ids else set()
-        if category_ids != visible_category_ids:
-            raise ProjectPermissionDenied(
-                "Run does not exist or is not accessible."
-            )
-
-        has_completion_range = (
-            completed_from is not None or completed_to is not None
-        )
-        activity_history_ids = {
-            history.execution_id
-            for history in histories.values()
-            if not has_completion_range
-            or _completion_in_range(history, completed_from, completed_to)
-        }
-        activity_histories = [
-            history
-            for history in histories.values()
-            if history.execution_id in activity_history_ids
-        ]
-        status_ids = {
-            history.latest.status_id
-            for history in histories.values()
-            if history.latest.status_id is not None
-        }
-        statuses_by_id = {
-            status.id: status
-            for status in self.db.query(Statuses)
-            .filter(Statuses.id.in_(status_ids))
-            .all()
-        } if status_ids else {}
-
-        counts_by_environment: dict[
-            tuple[int | None, str], _EnvironmentCounts
-        ] = {}
-        for history in histories.values():
-            latest = history.latest
-            if latest.status_id is not None:
-                status = statuses_by_id.get(latest.status_id)
-                if status is None or status.status_set_id != history.status_set_id:
-                    raise RuntimeError(
-                        "Execution revision status does not belong to its "
-                        f"test-case version status set (execution {history.execution_id})."
-                    )
-
-            environment = latest.environment
-            if environment is not None and not isinstance(environment, dict):
-                raise RuntimeError(
-                    f"Execution {history.execution_id} has an invalid environment."
-                )
-            environment_key = json.dumps(
-                environment,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            )
-            group_key = (history.environment_shape_id, environment_key)
-            counts = counts_by_environment.setdefault(
-                group_key,
-                _EnvironmentCounts(
-                    environment_shape_id=history.environment_shape_id,
-                    environment=environment,
-                ),
-            )
-            counts.all_execution_count += 1
-            if (
-                latest.completed_at is not None
-                and history.execution_id in activity_history_ids
-            ):
-                counts.done_execution_count += 1
-            status_counts = counts.status_sets.setdefault(
-                history.status_set_id,
-                {},
-            )
-            status_id = latest.status_id
-            status_count = status_counts.setdefault(
-                status_id,
-                _StatusCount(
-                    name=(
-                        statuses_by_id[status_id].name
-                        if status_id is not None
-                        else "unclassified"
-                    ),
-                    background_color=(
-                        statuses_by_id[status_id].background_color
-                        if status_id is not None
-                        else None
-                    ),
-                ),
-            )
-            status_count.execution_count += 1
-
-        environments = []
-        for _, counts in sorted(
-            counts_by_environment.items(),
-            key=lambda item: (
-                item[0][0] is not None,
-                item[0][0] or 0,
-                item[0][1],
-            ),
-        ):
-            status_sets = _status_set_responses(counts.status_sets)
-            environments.append(
-                EnvironmentExecutionAggregateResponse(
-                    environment_shape_id=counts.environment_shape_id,
-                    environment=counts.environment,
-                    done_execution_count=counts.done_execution_count,
-                    all_execution_count=counts.all_execution_count,
-                    status_sets=status_sets,
-                )
-            )
-
-        query_time = datetime.now(timezone.utc)
-        all_execution_intervals: list[tuple[datetime, datetime]] = []
-        usable_execution_count = 0
-        timing_provisional = False
-        for history in activity_histories:
-            timing = _execution_timing(history, run, query_time)
-            if timing.usable:
-                usable_execution_count += 1
-                all_execution_intervals.extend(timing.intervals)
-                timing_provisional = timing_provisional or timing.provisional
-        timing_coverage = _timing_coverage(
-            len(activity_histories),
-            usable_execution_count,
-        )
-        run_span, total_effort = _aggregate_durations(
-            all_execution_intervals,
-            len(activity_histories),
-            usable_execution_count,
-        )
-
+            raise ProjectPermissionDenied("Run does not exist or is not accessible.")
+        row = rows[0]
+        self._validate_run(row, validate_environment=True)
         return [
             RunEnvironmentAggregateResponse(
-                run_id=run.id,
-                run_name=run.name,
-                run_span_seconds=run_span,
-                total_effort_seconds=total_effort,
-                timing_provisional=timing_provisional,
-                timing_coverage=timing_coverage,
-                environments=environments,
+                run_id=row["run_id"],
+                run_name=row["run_name"],
+                run_span_seconds=row["run_span_seconds"],
+                total_effort_seconds=row["total_effort_seconds"],
+                timing_provisional=row["timing_provisional"],
+                timing_coverage=self._coverage(
+                    row["activity_count"],
+                    row["usable_execution_count"],
+                ),
+                environments=[
+                    EnvironmentExecutionAggregateResponse(
+                        environment_shape_id=environment["environment_shape_id"],
+                        environment=environment["environment"],
+                        done_execution_count=environment["done_execution_count"],
+                        all_execution_count=environment["all_execution_count"],
+                        status_sets=self._status_sets(
+                            environment["status_sets"]
+                        ),
+                    )
+                    for environment in row["environments"]
+                ],
             )
         ]
 
@@ -502,435 +839,141 @@ class ExecutionAnalyticsService:
             user_id,
             ProjectPermission.TEST_EXECUTION_READ_SCOPED,
         )
-        rows = self._execution_rows(
-            filters=(Runs.project_id == project_id,),
-            order_by=(
-                Runs.id,
-                Executions.id,
-                ExecutionRevisions.revision_number,
-            ),
+        params = self._run_params(
+            user_id,
+            project_id=project_id,
+            completed_from=completed_from,
+            completed_to=completed_to,
         )
-
-        runs: dict[int, Runs] = {}
-        histories = self._group_execution_histories(rows)
-        histories_by_run_id: dict[int, list[_ExecutionHistory]] = defaultdict(list)
-        history_ids_by_run_id: dict[int, set[int]] = defaultdict(set)
-        for row in rows:
-            run, execution_id = row[0], row[1]
-            runs[run.id] = run
-            if (
-                execution_id is not None
-                and execution_id not in history_ids_by_run_id[run.id]
-            ):
-                histories_by_run_id[run.id].append(histories[execution_id])
-                history_ids_by_run_id[run.id].add(execution_id)
-
-        has_completion_range = (
-            completed_from is not None or completed_to is not None
-        )
-        activity_histories_by_run_id = histories_by_run_id
-        if has_completion_range:
-            activity_histories_by_run_id = {
-                run_id: [
-                    history
-                    for history in run_histories
-                    if _completion_in_range(
-                        history,
-                        completed_from,
-                        completed_to,
-                    )
-                ]
-                for run_id, run_histories in histories_by_run_id.items()
-            }
-        assignee_ids = {
-            history.latest.assigned_to
-            for run_histories in activity_histories_by_run_id.values()
-            for history in run_histories
-            if history.latest.assigned_to is not None
-        }
-        users_by_id = {
-            user.id: user
-            for user in self.db.query(Users)
-            .filter(Users.id.in_(assignee_ids))
-            .all()
-        } if assignee_ids else {}
-
-        query_time = datetime.now(timezone.utc)
+        statement = _RUN_ANALYTICS_CTES + _PROJECT_USER_OUTPUT_CTES + """
+SELECT
+    t.*,
+    coalesce(c.all_execution_count, 0) AS all_execution_count,
+    coalesce(u.users, '[]'::jsonb) AS users,
+    v.missing_revision_execution_id
+FROM run_timing t
+LEFT JOIN all_execution_counts c ON c.run_id = t.run_id
+LEFT JOIN users_output u ON u.run_id = t.run_id
+LEFT JOIN validation_errors v ON v.run_id = t.run_id
+ORDER BY t.run_id
+"""
+        rows = self.db.execute(self._statement(statement), params).mappings().all()
         responses = []
-        for run_id, run in sorted(runs.items()):
-            run_histories = histories_by_run_id.get(run_id, [])
-            activity_histories = activity_histories_by_run_id.get(run_id, [])
-            run_done_count = len(activity_histories) if has_completion_range else sum(
-                history.latest.completed_at is not None
-                for history in activity_histories
-            )
-            run_intervals: list[tuple[datetime, datetime]] = []
-            run_usable_count = 0
-            run_provisional = False
-            users: dict[int, _UserCounts] = {}
-
-            for history in activity_histories:
-                latest = history.latest
-                timing = _execution_timing(history, run, query_time)
-                if timing.usable:
-                    run_usable_count += 1
-                    run_intervals.extend(timing.intervals)
-                    run_provisional = run_provisional or timing.provisional
-
-                assignee_id = latest.assigned_to
-                if assignee_id is None:
-                    continue
-                if assignee_id not in users_by_id:
-                    raise RuntimeError(
-                        f"Execution {history.execution_id} references a missing assignee."
-                    )
-                user_data = users.setdefault(
-                    assignee_id,
-                    _UserCounts(),
+        for row in rows:
+            if row["missing_revision_execution_id"] is not None:
+                raise RuntimeError(
+                    "Execution "
+                    f"{row['missing_revision_execution_id']} has no initial revision."
                 )
-                user_data.execution_count += 1
-                if latest.completed_at is not None:
-                    user_data.done_execution_count += 1
-                if timing.usable:
-                    user_data.usable_execution_count += 1
-                    user_data.intervals.extend(timing.intervals)
-                    user_data.provisional = (
-                        user_data.provisional or timing.provisional
-                    )
-
-            run_span, run_effort = _aggregate_durations(
-                run_intervals,
-                len(activity_histories),
-                run_usable_count,
-            )
-            user_responses = []
-            for assignee_id, user_data in sorted(users.items()):
-                work_span, effort = _aggregate_durations(
-                    user_data.intervals,
-                    user_data.execution_count,
-                    user_data.usable_execution_count,
-                )
-                assignee = users_by_id[assignee_id]
-                user_responses.append(
-                    UserRunExecutionAggregateResponse(
-                        user_id=assignee_id,
-                        user_name=f"{assignee.first_name} {assignee.last_name}".strip(),
-                        done_execution_count=user_data.done_execution_count,
-                        work_span_seconds=work_span,
-                        total_effort_seconds=effort,
-                        timing_provisional=user_data.provisional,
-                        timing_coverage=_timing_coverage(
-                            user_data.execution_count,
-                            user_data.usable_execution_count,
-                        ),
-                    )
-                )
-
             responses.append(
                 ProjectRunUserAggregateResponse(
-                    project_id=project_id,
-                    run_id=run.id,
-                    run_name=run.name,
-                    done_execution_count=run_done_count,
-                    all_execution_count=len(run_histories),
-                    run_span_seconds=run_span,
-                    total_effort_seconds=run_effort,
-                    timing_provisional=run_provisional,
-                    timing_coverage=_timing_coverage(
-                        len(activity_histories),
-                        run_usable_count,
+                    project_id=row["project_id"],
+                    run_id=row["run_id"],
+                    run_name=row["run_name"],
+                    done_execution_count=row["done_execution_count"],
+                    all_execution_count=row["all_execution_count"],
+                    run_span_seconds=row["run_span_seconds"],
+                    total_effort_seconds=row["total_effort_seconds"],
+                    timing_provisional=row["timing_provisional"],
+                    timing_coverage=self._coverage(
+                        row["activity_count"],
+                        row["usable_execution_count"],
                     ),
-                    users=user_responses,
+                    users=[
+                        UserRunExecutionAggregateResponse(**user)
+                        for user in row["users"]
+                    ],
                 )
             )
         return responses
 
-    def _execution_rows(self, filters, order_by, include_environment=False):
-        columns = (
-            Runs,
-            Executions.id,
-            TestCaseVersions.status_set_id,
-            TestCaseVersions.environment_shape_id,
-            Categories,
-            TestSuites,
-            ExecutionRevisions.revision_number,
-            ExecutionRevisions.action,
-            ExecutionRevisions.created_at,
-            ExecutionRevisions.running,
-            ExecutionRevisions.started_at,
-            ExecutionRevisions.completed_at,
-            ExecutionRevisions.status_id,
-            ExecutionRevisions.assigned_to,
-        )
-        if include_environment:
-            columns += (ExecutionRevisions.environment,)
-        return (
-            self.db.query(*columns)
-            .outerjoin(Executions, Executions.run_id == Runs.id)
-            .outerjoin(
-                TestCaseVersions,
-                TestCaseVersions.id == Executions.test_case_version_id,
+    def _run_params(
+        self,
+        user_id: int,
+        *,
+        run_id: int | None = None,
+        project_id: int | None = None,
+        completed_from: date | None,
+        completed_to: date | None,
+    ) -> dict[str, Any]:
+        return {
+            "user_id": user_id,
+            "project_permission_code": (
+                ProjectPermission.TEST_EXECUTION_READ_SCOPED.code
+            ),
+            "catalog_permission_code": (
+                ProjectPermission.TEST_CATALOG_READ_SCOPED.code
+            ),
+            "project_id": project_id,
+            "run_id": run_id,
+            "completed_from": completed_from,
+            "completed_to": completed_to,
+            "query_time": datetime.now(timezone.utc),
+        }
+
+    @staticmethod
+    def _statement(statement: str) -> TextClause:
+        return text(statement)
+
+    def _validate_run(
+        self,
+        row: Mapping[str, Any],
+        *,
+        validate_environment: bool = False,
+    ) -> None:
+        if row["invisible_category_id"] is not None:
+            raise ProjectPermissionDenied(
+                "Run does not exist or is not accessible."
             )
-            .outerjoin(TestCases, TestCases.id == TestCaseVersions.test_case_id)
-            .outerjoin(Categories, Categories.id == TestCases.category_id)
-            .outerjoin(TestSuites, TestSuites.id == Categories.test_suite_id)
-            .outerjoin(
-                ExecutionRevisions,
-                ExecutionRevisions.execution_id == Executions.id,
+        if row["missing_revision_execution_id"] is not None:
+            raise RuntimeError(
+                "Execution "
+                f"{row['missing_revision_execution_id']} has no initial revision."
             )
-            .filter(*filters)
-            .order_by(*order_by)
-            .all()
+        if row["invalid_status_execution_id"] is not None:
+            raise RuntimeError(
+                "Execution revision status does not belong to its "
+                "test-case version status set "
+                f"(execution {row['invalid_status_execution_id']})."
+            )
+        if (
+            validate_environment
+            and row["invalid_environment_execution_id"] is not None
+        ):
+            raise RuntimeError(
+                "Execution "
+                f"{row['invalid_environment_execution_id']} has an invalid environment."
+            )
+
+    @staticmethod
+    def _coverage(
+        execution_count: int,
+        usable_execution_count: int,
+    ) -> ExecutionTimingCoverageResponse:
+        if usable_execution_count == execution_count:
+            coverage_state = "complete"
+        elif usable_execution_count == 0:
+            coverage_state = "unavailable"
+        else:
+            coverage_state = "partial"
+        return ExecutionTimingCoverageResponse(
+            execution_count=execution_count,
+            usable_execution_count=usable_execution_count,
+            complete=execution_count == usable_execution_count,
+            coverage_state=coverage_state,
         )
 
     @staticmethod
-    def _group_execution_histories(
-        rows,
-        include_environment: bool = False,
-    ) -> dict[int, _ExecutionHistory]:
-        histories: dict[int, _ExecutionHistory] = {}
-        for row in rows:
-            (
-                _,
-                execution_id,
-                status_set_id,
-                environment_shape_id,
-                category,
-                suite,
-                revision_number,
-                action,
-                created_at,
-                running,
-                started_at,
-                completed_at,
-                status_id,
-                assigned_to,
-                *revision_extra,
-            ) = row
-            environment = revision_extra[0] if include_environment else None
-            if execution_id is None:
-                continue
-            if status_set_id is None or category is None or suite is None:
-                raise RuntimeError(
-                    f"Execution {execution_id} has incomplete catalog references."
-                )
-            history = histories.get(execution_id)
-            if history is None:
-                history = _ExecutionHistory(
-                    execution_id=execution_id,
-                    status_set_id=status_set_id,
-                    environment_shape_id=environment_shape_id,
-                    category=category,
-                    suite=suite,
-                )
-                histories[execution_id] = history
-            if revision_number is not None:
-                history.revisions.append(
-                    _RevisionData(
-                        revision_number=revision_number,
-                        action=action,
-                        created_at=created_at,
-                        running=running,
-                        started_at=started_at,
-                        completed_at=completed_at,
-                        status_id=status_id,
-                        assigned_to=assigned_to,
-                        environment=environment,
-                    )
-                )
-        return histories
-
-
-def _status_set_responses(
-    status_sets: dict[int, dict[int | None, _StatusCount]],
-) -> list[ExecutionStatusSetCountResponse]:
-    return [
-        ExecutionStatusSetCountResponse(
-            status_set_id=status_set_id,
-            statuses=[
-                ExecutionStatusCountResponse(
-                    status_id=status_id,
-                    status_name=status_count.name,
-                    execution_count=status_count.execution_count,
-                    background_color=status_count.background_color,
-                )
-                for status_id, status_count in sorted(
-                    status_counts.items(),
-                    key=lambda item: (
-                        item[0] is None,
-                        item[0] if item[0] is not None else 0,
-                    ),
-                )
-            ],
-        )
-        for status_set_id, status_counts in sorted(status_sets.items())
-    ]
-
-
-def _execution_timing(
-    history: _ExecutionHistory,
-    run: Runs,
-    query_time: datetime,
-) -> _TimingResult:
-    revisions = history.revisions
-    if not revisions:
-        return _TimingResult(usable=False, intervals=[], provisional=False)
-
-    run_start = _utc(run.started_at) if run.started_at is not None else None
-    run_end = _utc(run.done_at) if run.done_at is not None else _utc(query_time)
-    if run_start is None:
-        if any(
-            revision.started_at is not None or revision.running
-            for revision in revisions
-        ):
-            return _TimingResult(usable=False, intervals=[], provisional=False)
-        return _TimingResult(usable=True, intervals=[], provisional=False)
-    if (
-        revisions[0].action == "legacy_snapshot"
-        and revisions[0].started_at is not None
-    ):
-        return _TimingResult(usable=False, intervals=[], provisional=False)
-
-    active_start: datetime | None = None
-    was_running = False
-    started_once = False
-    intervals: list[tuple[datetime, datetime]] = []
-    provisional = False
-
-    for revision in revisions:
-        is_running = revision.running
-        if is_running and not was_running:
-            start_at = (
-                revision.started_at
-                if not started_once
-                else revision.created_at
+    def _status_sets(
+        values: list[dict[str, Any]],
+    ) -> list[ExecutionStatusSetCountResponse]:
+        return [
+            ExecutionStatusSetCountResponse(
+                status_set_id=status_set["status_set_id"],
+                statuses=[
+                    ExecutionStatusCountResponse(**status)
+                    for status in status_set["statuses"]
+                ],
             )
-            if start_at is None:
-                return _TimingResult(
-                    usable=False,
-                    intervals=[],
-                    provisional=False,
-                )
-            active_start = _utc(start_at)
-            started_once = True
-        elif was_running and not is_running:
-            if active_start is None:
-                return _TimingResult(
-                    usable=False,
-                    intervals=[],
-                    provisional=False,
-                )
-            end_at = (
-                revision.completed_at
-                if revision.action == "completed"
-                and revision.completed_at is not None
-                else revision.created_at
-            )
-            interval = _clip_interval(
-                active_start,
-                _utc(end_at),
-                run_start,
-                run_end,
-            )
-            if interval is not None:
-                intervals.append(interval)
-            active_start = None
-
-        if revision.started_at is not None:
-            started_once = True
-        was_running = is_running
-
-    if was_running:
-        if active_start is None:
-            return _TimingResult(
-                usable=False,
-                intervals=[],
-                provisional=False,
-            )
-        provisional = run.done_at is None
-        interval = _clip_interval(active_start, run_end, run_start, run_end)
-        if interval is not None:
-            intervals.append(interval)
-
-    return _TimingResult(
-        usable=True,
-        intervals=intervals,
-        provisional=provisional,
-    )
-
-
-def _clip_interval(
-    start: datetime,
-    end: datetime,
-    run_start: datetime,
-    run_end: datetime,
-) -> tuple[datetime, datetime] | None:
-    clipped_start = max(start, run_start)
-    clipped_end = min(end, run_end)
-    if clipped_end <= clipped_start:
-        return None
-    return clipped_start, clipped_end
-
-
-def _aggregate_durations(
-    intervals: list[tuple[datetime, datetime]],
-    execution_count: int,
-    usable_execution_count: int,
-) -> tuple[float | None, float | None]:
-    if execution_count == 0:
-        return 0.0, 0.0
-    if usable_execution_count == 0:
-        return None, None
-
-    ordered = sorted(intervals)
-    total_effort = sum((end - start).total_seconds() for start, end in ordered)
-    span = 0.0
-    if ordered:
-        merged_start, merged_end = ordered[0]
-        for start, end in ordered[1:]:
-            if start <= merged_end:
-                merged_end = max(merged_end, end)
-            else:
-                span += (merged_end - merged_start).total_seconds()
-                merged_start, merged_end = start, end
-        span += (merged_end - merged_start).total_seconds()
-    return span, total_effort
-
-
-def _timing_coverage(
-    execution_count: int,
-    usable_execution_count: int,
-) -> ExecutionTimingCoverageResponse:
-    if usable_execution_count == execution_count:
-        coverage_state = "complete"
-    elif usable_execution_count == 0:
-        coverage_state = "unavailable"
-    else:
-        coverage_state = "partial"
-    return ExecutionTimingCoverageResponse(
-        execution_count=execution_count,
-        usable_execution_count=usable_execution_count,
-        complete=execution_count == usable_execution_count,
-        coverage_state=coverage_state,
-    )
-
-
-def _utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
-def _completion_in_range(
-    history: _ExecutionHistory,
-    completed_from: date | None,
-    completed_to: date | None,
-) -> bool:
-    completed_at = history.latest.completed_at
-    if completed_at is None:
-        return False
-    completion_date = _utc(completed_at).date()
-    return (
-        (completed_from is None or completion_date >= completed_from)
-        and (completed_to is None or completion_date <= completed_to)
-    )
+            for status_set in values
+        ]
