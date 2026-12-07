@@ -10,6 +10,7 @@ from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session, aliased, joinedload
 
+from app.backend.library.execution_states import ExecutionState
 from app.backend.library.permissions_library import ProjectPermission
 from app.backend.schemas.test_catalog.statuses import StatusResponse
 from app.backend.schemas.test_execution.runs import (
@@ -29,10 +30,13 @@ from app.backend.schemas.test_execution.runs import (
     ExecutionHistoryResponse,
     ExecutionInvalidateResponse,
     ExecutionInvalidateServiceRequest,
+    ExecutionPauseServiceRequest,
     ExecutionReference,
     ExecutionReferenceGroup,
+    ExecutionResumeServiceRequest,
     ExecutionStartResponse,
     ExecutionStartServiceRequest,
+    ExecutionStateTransitionResponse,
     ExecutionUpdateResponse,
     ExecutionUpdateServiceRequest,
     RunTestCaseVersionResponse,
@@ -290,6 +294,8 @@ class ExecutionService:
                 started_at=revision.started_at,
                 completed_at=revision.completed_at,
                 completed_by=revision.completed_by,
+                running=revision.running,
+                state=revision.state,
                 revision_number=revision.revision_number,
                 revision_created_by=revision.created_by,
                 revision_created_by_email=revision_created_by_email,
@@ -360,6 +366,8 @@ class ExecutionService:
             raise RuntimeError(f"Execution {execution.id} has no initial revision.")
         if revision.started_at is None:
             raise ValueError("Execution must be started before attaching a file.")
+        if not revision.running:
+            raise ValueError("Execution must be running to attach a file.")
         if run.done_at is not None:
             raise ValueError("Attachments cannot be added to a closed run.")
         if revision.completed_at is not None:
@@ -574,6 +582,8 @@ class ExecutionService:
                     "started_by",
                     "completed_at",
                     "completed_by",
+                    "running",
+                    "state",
                     "status_id",
                     "actual_result",
                     "environment",
@@ -612,6 +622,8 @@ class ExecutionService:
                 ExecutionAssignmentResponse(
                     id=execution.id,
                     assigned_to=revision.assigned_to,
+                    running=revision.running,
+                    state=revision.state,
                     revision_number=revision.revision_number,
                     revision_created_by=revision.created_by,
                     revision_created_at=revision.created_at,
@@ -710,6 +722,8 @@ class ExecutionService:
                 "started_by",
                 "completed_at",
                 "completed_by",
+                "running",
+                "state",
                 "status_id",
                 "actual_result",
                 "environment",
@@ -719,6 +733,10 @@ class ExecutionService:
             for field in state_fields:
                 if field == "valid":
                     state[field] = False
+                elif field == "running":
+                    state[field] = False
+                elif field == "state":
+                    state[field] = ExecutionState.INVALIDATED
                 else:
                     state[field] = deepcopy(getattr(current, field))
             revision_number = (
@@ -749,6 +767,10 @@ class ExecutionService:
             for field in state_fields:
                 if field == "environment":
                     state[field] = deepcopy(current.environment)
+                elif field == "running":
+                    state[field] = False
+                elif field == "state":
+                    state[field] = ExecutionState.NOT_STARTED
                 else:
                     state[field] = None if field != "valid" else True
             revision_number = (
@@ -903,6 +925,8 @@ class ExecutionService:
             "started_by",
             "completed_at",
             "completed_by",
+            "running",
+            "state",
             "status_id",
             "actual_result",
             "environment",
@@ -914,6 +938,10 @@ class ExecutionService:
                 state[field] = deepcopy(started_at)
             elif field == "started_by":
                 state[field] = deepcopy(request.user_id)
+            elif field == "running":
+                state[field] = True
+            elif field == "state":
+                state[field] = ExecutionState.IN_PROGRESS
             else:
                 state[field] = deepcopy(getattr(current, field))
         revision_number = (
@@ -944,6 +972,8 @@ class ExecutionService:
             started_at=started_at,
             started_by=request.user_id,
             assigned_to=revision.assigned_to,
+            running=revision.running,
+            state=revision.state,
             revision_number=revision.revision_number,
             revision_created_by=revision.created_by,
             revision_created_at=revision.created_at,
@@ -954,6 +984,160 @@ class ExecutionService:
             self.db.rollback()
             raise
         return response
+
+    def _transition_execution_running_state(
+        self,
+        *,
+        execution_id: int,
+        user_id: int,
+        running: bool,
+        state: str,
+        action: str,
+    ) -> ExecutionStateTransitionResponse:
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
+            user_id=user_id,
+            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
+        )
+        run_id = (
+            self.db.query(Executions.run_id)
+            .filter(Executions.id == execution_id)
+            .scalar()
+        )
+        if run_id is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        run = (
+            self.db.query(Runs)
+            .filter(
+                Runs.id == run_id,
+                Runs.project_id.in_(accessible_project_ids),
+            )
+            .with_for_update()
+            .first()
+        )
+        if run is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        execution = (
+            self.db.query(Executions)
+            .filter(
+                Executions.id == execution_id,
+                Executions.run_id == run.id,
+            )
+            .with_for_update()
+            .first()
+        )
+        if execution is None:
+            raise ProjectPermissionDenied(
+                "Execution does not exist or is not accessible."
+            )
+        current = (
+            self.db.query(ExecutionRevisions)
+            .filter(ExecutionRevisions.execution_id == execution.id)
+            .order_by(ExecutionRevisions.revision_number.desc())
+            .first()
+        )
+        if current is None:
+            raise RuntimeError(f"Execution {execution.id} has no initial revision.")
+        if run.started_at is None:
+            raise ValueError("Run must be started before changing execution state.")
+        if run.done_at is not None:
+            raise ValueError("Execution state cannot change after run closure.")
+        if current.started_at is None:
+            raise ValueError(
+                "Execution must be started before it can be paused or resumed."
+            )
+        if current.completed_at is not None:
+            raise ValueError("A completed execution cannot be paused or resumed.")
+        if current.valid is False:
+            raise ValueError("An invalid execution cannot be paused or resumed.")
+        if current.running == running:
+            if running:
+                raise ValueError("Execution is already running.")
+            raise ValueError("Execution is already stopped.")
+
+        transition_at = datetime.now(timezone.utc)
+        state_fields = (
+            "assigned_to",
+            "started_at",
+            "started_by",
+            "completed_at",
+            "completed_by",
+            "running",
+            "state",
+            "status_id",
+            "actual_result",
+            "environment",
+            "valid",
+        )
+        revision_state: dict[str, Any] = {}
+        for field in state_fields:
+            if field == "running":
+                revision_state[field] = running
+            elif field == "state":
+                revision_state[field] = state
+            else:
+                revision_state[field] = deepcopy(getattr(current, field))
+        revision_number = (
+            self.db.query(
+                func.coalesce(func.max(ExecutionRevisions.revision_number), 0)
+            )
+            .filter(ExecutionRevisions.execution_id == execution.id)
+            .scalar()
+            + 1
+        )
+        execution.timeline_sequence += 1
+        revision = ExecutionRevisions(
+            execution_id=execution.id,
+            revision_number=revision_number,
+            timeline_sequence=execution.timeline_sequence,
+            action=action,
+            created_at=transition_at,
+            created_by=user_id,
+            **revision_state,
+        )
+        self.db.add(revision)
+        self.db.flush()
+        response = ExecutionStateTransitionResponse(
+            id=execution.id,
+            running=revision.running,
+            state=revision.state,
+            revision_number=revision.revision_number,
+            revision_created_by=revision.created_by,
+            revision_created_at=revision.created_at,
+        )
+        try:
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+        return response
+
+    def pause_execution(
+        self,
+        request: ExecutionPauseServiceRequest,
+    ) -> ExecutionStateTransitionResponse:
+        return self._transition_execution_running_state(
+            execution_id=request.execution_id,
+            user_id=request.user_id,
+            running=False,
+            state=request.state,
+            action="paused",
+        )
+
+    def resume_execution(
+        self,
+        request: ExecutionResumeServiceRequest,
+    ) -> ExecutionStateTransitionResponse:
+        return self._transition_execution_running_state(
+            execution_id=request.execution_id,
+            user_id=request.user_id,
+            running=True,
+            state=request.state,
+            action="resumed",
+        )
 
     def update_execution(
         self,
@@ -1014,6 +1198,8 @@ class ExecutionService:
             raise ValueError("A completed execution cannot be updated.")
         if current.started_at is None:
             raise ValueError("Execution must be started before it can be updated.")
+        if not current.running:
+            raise ValueError("Execution must be running before it can be updated.")
         if current.valid is False:
             raise ValueError("An invalid execution cannot be updated.")
 
@@ -1143,6 +1329,8 @@ class ExecutionService:
                 "started_by",
                 "completed_at",
                 "completed_by",
+                "running",
+                "state",
                 "status_id",
                 "actual_result",
                 "environment",
@@ -1184,6 +1372,8 @@ class ExecutionService:
             environment=revision.environment,
             completed_at=revision.completed_at,
             completed_by=revision.completed_by,
+            running=revision.running,
+            state=revision.state,
             revision_number=revision.revision_number,
             revision_created_by=revision.created_by,
             revision_created_at=revision.created_at,
@@ -1264,6 +1454,8 @@ class ExecutionService:
             "started_by",
             "completed_at",
             "completed_by",
+            "running",
+            "state",
             "status_id",
             "actual_result",
             "environment",
@@ -1275,6 +1467,10 @@ class ExecutionService:
                 state[field] = deepcopy(completed_at)
             elif field == "completed_by":
                 state[field] = deepcopy(request.user_id)
+            elif field == "running":
+                state[field] = False
+            elif field == "state":
+                state[field] = ExecutionState.COMPLETED
             else:
                 state[field] = deepcopy(getattr(current, field))
         revision_number = (
@@ -1309,6 +1505,8 @@ class ExecutionService:
             actual_result=revision.actual_result,
             environment=revision.environment,
             valid=revision.valid,
+            running=revision.running,
+            state=revision.state,
             completed_at=completed_at,
             completed_by=request.user_id,
             revision_number=revision.revision_number,
@@ -1432,6 +1630,8 @@ class ExecutionService:
                 started_by=revision.started_by,
                 completed_at=revision.completed_at,
                 completed_by=revision.completed_by,
+                running=revision.running,
+                state=revision.state,
                 status_id=revision.status_id,
                 actual_result=revision.actual_result,
                 environment=revision.environment,

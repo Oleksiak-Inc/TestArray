@@ -107,9 +107,11 @@ project-owned suites and descendants. See
 | `POST /runs` | `TEST_EXECUTION_SETUP_WRITE` and `TEST_CATALOG_READ` | Create a run with selected versions/environments atomically. |
 | `POST /runs/populate` | `TEST_EXECUTION_SETUP_WRITE` and `TEST_CATALOG_READ` | Add executions to an open run atomically. |
 | `POST /runs/{run_id}/start` | `TEST_EXECUTION_SETUP_WRITE` | Start a run. |
-| `POST /runs/{run_id}/done` | `TEST_EXECUTION_SETUP_WRITE` | Close a run; incomplete executions remain incomplete but locked. |
+| `POST /runs/{run_id}/done` | `TEST_EXECUTION_SETUP_WRITE` | Close a run; incomplete executions remain incomplete but locked, and running executions are stopped. |
 | `POST /executions/get` | `TEST_EXECUTION_READ` | Retrieve execution state by query. |
 | `POST /executions/{execution_id}/start` | `TEST_EXECUTION_WRITE` | Start an assigned execution in an open, started run. |
+| `POST /executions/{execution_id}/pause` | `TEST_EXECUTION_WRITE` | Stop active-time accumulation and record a descriptive state in a revision. |
+| `POST /executions/{execution_id}/resume` | `TEST_EXECUTION_WRITE` | Resume active-time accumulation and record a descriptive state in a revision. |
 | `POST /executions/{execution_id}/complete` | `TEST_EXECUTION_WRITE` | Explicitly complete an eligible execution. |
 | `POST /executions/history/query` | `TEST_EXECUTION_READ` | Query revision history and attachment presence. |
 | `POST /executions/update` | `TEST_EXECUTION_WRITE` | Patch execution work and environment. |
@@ -118,11 +120,23 @@ project-owned suites and descendants. See
 | `POST /executions/{execution_id}/attachments` | `TEST_EXECUTION_WRITE` | Upload an attachment; returns `201` and a list payload. |
 | `POST /executions/attachments/query` | `TEST_EXECUTION_READ` | Query attachment metadata. |
 | `GET /executions/attachments/{attachment_id}/download` | `TEST_EXECUTION_READ` | Download attachment bytes. |
+| `POST /analytics/runs/{run_id}/categories/query` | `TEST_EXECUTION_READ` and `TEST_CATALOG_READ` | Aggregate current status counts by visible category plus completion and timing activity. Optional `completed_from`/`completed_to` date bounds scope completion and timing activity. |
+| `POST /analytics/projects/{project_id}/runs/users/query` | `TEST_EXECUTION_READ` | Aggregate all-time execution denominators plus completion counts and active-time metrics, optionally scoped by completion-date bounds. |
 
-Each route also enforces applicable project-scoped permissions against the
-run's project. Run creation/population additionally checks catalog visibility
-for submitted versions. See
+Each execution route also enforces applicable project-scoped permissions
+against the requested project's or run's project. Run creation/population
+additionally checks catalog visibility for submitted versions. See
 [test execution architecture](./architecture_test_execution.md).
+
+The category aggregation additionally requires project-scoped
+`TEST_CATALOG_READ_SCOPED` for any project-owned catalog suites represented
+in the run. The project aggregation includes every run in the readable
+project; it does not include catalog fields.
+
+Metric definitions and interval-coverage semantics for the execution
+aggregation routes are documented in the
+[aggregation API plan](./aggregation_api_plan.md). Omitting both completion
+date bounds returns all-time results.
 
 ## Operational endpoints
 

@@ -38,6 +38,13 @@ class ExecutionRevisions(Base):
     started_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)
     completed_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    running = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    state = Column(String(255), nullable=False, server_default=text("'Not started'"))
     status_id = Column(Integer, ForeignKey("statuses.id"), nullable=True)
     actual_result = Column(Text, nullable=True)
     environment = Column(JSONB, nullable=True)

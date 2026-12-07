@@ -16,7 +16,9 @@ is separate from each execution's lifecycle:
 - Starting sets `started_at` and `started_by`.
 - Closing sets `done_at` and `done_by`.
 - A run cannot be reopened. It may be closed while executions are incomplete.
-  Closing locks its executions but does not complete them.
+  Closing locks its executions but does not complete them. Any execution still
+  marked running is stopped in the same transaction, with a revision timestamped
+  at run closure.
 
 The run's project is the scope anchor for execution reads and writes.
 
@@ -36,6 +38,8 @@ state after the change:
 
 - assignee
 - start and completion timestamps/actors
+- `running`, indicating whether active-time accumulation is in progress
+- `state`, a descriptive string for the state after this revision
 - status and actual result
 - environment JSONB
 - validity
@@ -48,11 +52,22 @@ not an event payload. There are no mutable duplicate state fields on
 returns `revision_number`, `revision_created_at`, and `revision_created_by`
 instead.
 
+`running` is the only field used for time accumulation: true means that the
+active interval continues from the revision timestamp; false means it is
+stopped. It is false before start, after a pause, after completion, after
+invalidation, and when run closure stops an execution. `state` is a free-form
+descriptive string, not a lifecycle enum or timing input. The backend provides
+default labels, while pause/resume requests can supply a non-empty label up to
+255 characters. Each revision records the resulting values; earlier revisions
+describe their historical state, not the current state.
+
 The following changes create a revision:
 
-- Initial execution creation during run creation or population.
+- A new execution starts with `running=false` and state `"Not started"`.
+Initial execution creation occurs during run creation or population.
 - A changed assignment.
 - Starting an execution.
+- Pausing or resuming an execution.
 - An execution-work update that changes at least one value.
 - Invalidating an execution.
 - Completing an execution.
@@ -155,13 +170,32 @@ a revision; assigning the same user again does not.
 
 A run must be started before an execution can be started. The execution must
 be valid, not already started, and assigned to the caller. Starting records
-the timestamp and caller in a revision.
+the timestamp and caller in a revision, with `running=true` and state
+`"In progress"`.
 
-Execution work requires an open, started run and a valid, started execution.
+Pausing requires a valid, started, running execution in an open, started run.
+It creates a `paused` revision with `running=false` and the supplied
+descriptive state. Resuming requires a valid, started, stopped execution in
+an open, started run; it creates a `resumed` revision with `running=true` and
+the supplied state. Repeated pause/resume requests that do not change the
+running state are rejected. The backend does not impose a shared state
+vocabulary; the `running` boolean alone controls active-time accumulation.
+
+Execution work updates and attachment uploads require an open, started run and
+a valid, started, running execution. Completion may occur while stopped; its
+revision always sets `running=false`, so no time is accumulated after the last
+pause. Invalidation also stops an active interval and marks the original
+execution not running.
 Updates are patches: omitted fields remain unchanged and explicit `null`
 clears nullable `status_id` or `actual_result`. Environment updates are
 object patches. A changed update produces a full snapshot; a no-op save does
 not.
+
+Closing a run remains terminal and does not complete incomplete executions.
+Within the same transaction, it creates a `run_closed` stop revision for each
+execution still marked running, using the run's `done_at` as the interval end.
+Already paused executions remain stopped. This prevents a closed run from
+leaving executions that appear to be actively running.
 
 ### Invalidation
 
@@ -175,12 +209,12 @@ execution.
 
 ### Attachments
 
-Uploading requires an open run and a valid, started, incomplete execution.
-The upload is validated and the file is written before attachment metadata is
-committed. If the database operation fails, the transaction is rolled back
-and the uploaded file is removed. Uploading does not create an execution
-revision, but consumes a timeline sequence and is visible in subsequent
-revision-history snapshots.
+Uploading requires an open run and a valid, started, running, incomplete
+execution. The upload is validated and the file is written before attachment
+metadata is committed. If the database operation fails, the transaction is
+rolled back and the uploaded file is removed. Uploading does not create an
+execution revision, but consumes a timeline sequence and is visible in
+subsequent revision-history snapshots.
 
 ## API contract
 
@@ -210,6 +244,10 @@ New routes:
 - `POST /executions/{execution_id}/complete` records the explicit terminal
   completion and returns the completed state in the existing list-wrapped
   response style.
+- `POST /executions/{execution_id}/pause` and
+  `POST /executions/{execution_id}/resume` accept a `state` string and record
+  the transition and resulting state in a revision. The string is trimmed,
+  must not be empty, and is limited to 255 characters.
 - `POST /executions/history/query` accepts one or more execution IDs and
   returns chronological revisions with snapshot fields, actor/time/action,
   and attachment IDs/metadata derived at each revision sequence. It uses
@@ -218,15 +256,24 @@ New routes:
 The frontend does not send revision numbers or snapshots. The backend decides
 whether a write changes state and creates a revision as needed.
 
+The migration backfills running/state values for existing revision snapshots
+from their start/completion/validity fields. Existing history has no
+pause/resume transitions, so it cannot establish accurate active duration for
+time before this feature; active-time aggregation must not treat legacy
+wall-clock intervals as measured active time. For already-closed runs, it adds
+a `run_closed` revision at the recorded closure time for any execution that
+would otherwise remain marked running.
+
 ## Frontend behavior
 
 The run page displays completed count separately from run closure. The
 execution dialog keeps existing assignment, start, update, and attachment
-workflows, adds an explicit completion action, and locks editing after
-completion or run closure. Its history control calls the new history API and
-displays the ordered snapshots and the attachment metadata present at each
-revision. The frontend does not reconstruct revision diffs or attachment
-timelines.
+workflows, adds explicit pause/resume and completion actions, and locks
+execution-work editing while stopped, after completion, or after run closure.
+The dialog displays the current running flag and descriptive state, and its
+history control shows those values for each revision. The run execution list
+also distinguishes running and stopped executions. The frontend does not
+reconstruct revision diffs or attachment timelines.
 
 ## Migration and known history boundary
 

@@ -15,30 +15,35 @@ from app.backend.schemas.identity.platform_authorization import (
     PlatformAuthorizationResponse,
 )
 from app.backend.schemas.test_execution.runs import (
-    ExecutionCompleteResponse,
-    ExecutionCompleteServiceRequest,
-    ExecutionHistoryQueryRequest,
-    ExecutionHistoryQueryServiceRequest,
-    ExecutionHistoryResponse,
-    ExecutionGetRequest,
-    ExecutionGetResponse,
-    ExecutionGetServiceRequest,
+    ExecutionAssignmentRequest,
+    ExecutionAssignmentResponse,
+    ExecutionAssignmentServiceRequest,
+    ExecutionAttachmentDownloadServiceRequest,
     ExecutionAttachmentResponse,
     ExecutionAttachmentUploadServiceRequest,
     ExecutionAttachmentsQueryRequest,
     ExecutionAttachmentsQueryServiceRequest,
+    ExecutionCompleteResponse,
+    ExecutionCompleteServiceRequest,
+    ExecutionGetRequest,
+    ExecutionGetResponse,
+    ExecutionGetServiceRequest,
+    ExecutionHistoryQueryRequest,
+    ExecutionHistoryQueryServiceRequest,
+    ExecutionHistoryResponse,
+    ExecutionInvalidateRequest,
+    ExecutionInvalidateResponse,
+    ExecutionInvalidateServiceRequest,
+    ExecutionPauseRequest,
+    ExecutionPauseServiceRequest,
+    ExecutionResumeRequest,
+    ExecutionResumeServiceRequest,
     ExecutionStartResponse,
     ExecutionStartServiceRequest,
+    ExecutionStateTransitionResponse,
     ExecutionUpdateRequest,
     ExecutionUpdateResponse,
     ExecutionUpdateServiceRequest,
-    ExecutionAssignmentRequest,
-    ExecutionAssignmentServiceRequest,
-    ExecutionAssignmentResponse,
-    ExecutionInvalidateRequest,
-    ExecutionInvalidateServiceRequest,
-    ExecutionInvalidateResponse,
-    ExecutionAttachmentDownloadServiceRequest,
     RunCreateRequest,
     RunCreateResponse,
     RunCreateServiceRequest,
@@ -101,6 +106,60 @@ def start_execution(
             ExecutionStartServiceRequest(
                 execution_id=execution_id,
                 user_id=permission_check.user_id,
+            )
+        )
+    except ProjectPermissionDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return [response]
+
+
+@router.post(
+    "/executions/{execution_id}/pause",
+    response_model=list[ExecutionStateTransitionResponse],
+)
+def pause_execution(
+    execution_id: int,
+    request: ExecutionPauseRequest,
+    db: Session = Depends(get_db),
+    permission_check: PlatformAuthorizationResponse = Depends(
+        has_permission(permission=PlatformPermission.TEST_EXECUTION_WRITE)
+    ),
+) -> list[ExecutionStateTransitionResponse]:
+    try:
+        response = ExecutionService(db).pause_execution(
+            ExecutionPauseServiceRequest(
+                execution_id=execution_id,
+                user_id=permission_check.user_id,
+                state=request.state,
+            )
+        )
+    except ProjectPermissionDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return [response]
+
+
+@router.post(
+    "/executions/{execution_id}/resume",
+    response_model=list[ExecutionStateTransitionResponse],
+)
+def resume_execution(
+    execution_id: int,
+    request: ExecutionResumeRequest,
+    db: Session = Depends(get_db),
+    permission_check: PlatformAuthorizationResponse = Depends(
+        has_permission(permission=PlatformPermission.TEST_EXECUTION_WRITE)
+    ),
+) -> list[ExecutionStateTransitionResponse]:
+    try:
+        response = ExecutionService(db).resume_execution(
+            ExecutionResumeServiceRequest(
+                execution_id=execution_id,
+                user_id=permission_check.user_id,
+                state=request.state,
             )
         )
     except ProjectPermissionDenied as exc:

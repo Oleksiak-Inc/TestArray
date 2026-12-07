@@ -7,6 +7,7 @@ from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from sqlalchemy import and_, func, or_, true
 from sqlalchemy.orm import Session, aliased, joinedload
 
+from app.backend.library.execution_states import ExecutionState
 from app.backend.library.permissions_library import ProjectPermission
 from app.backend.schemas.test_catalog.statuses import StatusResponse
 from app.backend.schemas.test_execution.runs import (
@@ -178,6 +179,8 @@ class RunService:
                     "started_by",
                     "completed_at",
                     "completed_by",
+                    "running",
+                    "state",
                     "status_id",
                     "actual_result",
                     "environment",
@@ -187,6 +190,10 @@ class RunService:
                 for field in state_fields:
                     if field == "environment":
                         state[field] = deepcopy(execution_data_item.environment)
+                    elif field == "running":
+                        state[field] = False
+                    elif field == "state":
+                        state[field] = ExecutionState.NOT_STARTED
                     else:
                         state[field] = None if field != "valid" else True
                 revision_number = (
@@ -371,6 +378,8 @@ class RunService:
                     "started_by",
                     "completed_at",
                     "completed_by",
+                    "running",
+                    "state",
                     "status_id",
                     "actual_result",
                     "environment",
@@ -380,6 +389,10 @@ class RunService:
                 for field in state_fields:
                     if field == "environment":
                         state[field] = deepcopy(execution_data_item.environment)
+                    elif field == "running":
+                        state[field] = False
+                    elif field == "state":
+                        state[field] = ExecutionState.NOT_STARTED
                     else:
                         state[field] = None if field != "valid" else True
                 revision_number = (
@@ -600,6 +613,8 @@ class RunService:
                     started_at=revision.started_at,
                     completed_at=revision.completed_at,
                     completed_by=revision.completed_by,
+                    running=revision.running,
+                    state=revision.state,
                     revision_number=revision.revision_number,
                     revision_created_by=revision.created_by,
                     revision_created_at=revision.created_at,
@@ -798,6 +813,8 @@ class RunService:
                         started_at=revision.started_at,
                         completed_at=revision.completed_at,
                         completed_by=revision.completed_by,
+                        running=revision.running,
+                        state=revision.state,
                         revision_number=revision.revision_number,
                         revision_created_by=revision.created_by,
                         revision_created_at=revision.created_at,
@@ -849,15 +866,84 @@ class RunService:
         if done_at <= run.started_at:
             raise ValueError("Run completion time must be after its start time.")
 
-        run.done_at = done_at
-        run.done_by = request.user_id
-        response = RunDoneResponse(
-            name=run.name,
-            started_at=run.started_at,
-            done_at=run.done_at,
-        )
-
         try:
+            execution_ids = (
+                self.db.query(Executions.id)
+                .filter(Executions.run_id == run.id)
+                .order_by(Executions.id)
+                .with_for_update()
+                .all()
+            )
+            latest_revision_number = (
+                self.db.query(func.max(ExecutionRevisions.revision_number))
+                .filter(ExecutionRevisions.execution_id == Executions.id)
+                .correlate(Executions)
+                .scalar_subquery()
+            )
+            latest_revisions = (
+                self.db.query(Executions, ExecutionRevisions)
+                .join(
+                    ExecutionRevisions,
+                    and_(
+                        ExecutionRevisions.execution_id == Executions.id,
+                        ExecutionRevisions.revision_number
+                        == latest_revision_number,
+                    ),
+                )
+                .filter(Executions.run_id == run.id)
+                .order_by(Executions.id)
+                .with_for_update()
+                .all()
+            )
+            if len(latest_revisions) != len(execution_ids):
+                raise RuntimeError(
+                    f"Run {run.id} contains one or more executions without revisions."
+                )
+            for execution, current in latest_revisions:
+                if not current.running:
+                    continue
+                state_fields = (
+                    "assigned_to",
+                    "started_at",
+                    "started_by",
+                    "completed_at",
+                    "completed_by",
+                    "running",
+                    "state",
+                    "status_id",
+                    "actual_result",
+                    "environment",
+                    "valid",
+                )
+                revision_state: dict[str, Any] = {}
+                for field in state_fields:
+                    if field == "running":
+                        revision_state[field] = False
+                    elif field == "state":
+                        revision_state[field] = ExecutionState.RUN_CLOSED
+                    else:
+                        revision_state[field] = deepcopy(
+                            getattr(current, field)
+                        )
+                execution.timeline_sequence += 1
+                self.db.add(
+                    ExecutionRevisions(
+                        execution_id=execution.id,
+                        revision_number=current.revision_number + 1,
+                        timeline_sequence=execution.timeline_sequence,
+                        action="run_closed",
+                        created_at=done_at,
+                        created_by=request.user_id,
+                        **revision_state,
+                    )
+                )
+            run.done_at = done_at
+            run.done_by = request.user_id
+            response = RunDoneResponse(
+                name=run.name,
+                started_at=run.started_at,
+                done_at=run.done_at,
+            )
             self.db.commit()
         except Exception:
             self.db.rollback()

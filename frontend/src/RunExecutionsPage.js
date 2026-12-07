@@ -2,11 +2,12 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api } from './api/client';
 import { useClickOutside } from './useClickOutside';
 import {
@@ -14,13 +15,17 @@ import {
   VscChevronRight,
   VscClearAll,
   VscClose,
+  VscDebugContinue,
+  VscDebugPause,
   VscDebugStart,
   VscGear,
   VscAccount,
   VscCheck,
+  VscChevronLeft,
   VscLayoutSidebarRight,
   VscLayoutSidebarRightOff,
   VscHistory,
+  VscInfo,
   VscSave,
 } from 'react-icons/vsc';
 
@@ -306,6 +311,85 @@ function assigneeLabel(execution) {
   return name || execution.assigned_to_email || `USER ${execution.assigned_to}`;
 }
 
+function formatExecutionDuration(seconds) {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) {
+    return 'UNAVAILABLE';
+  }
+  const totalSeconds = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const remainingSeconds = totalSeconds % 60;
+  return [hours, minutes, remainingSeconds]
+    .map((value) => String(value).padStart(2, '0'))
+    .join(':');
+}
+
+function CategoryStatusDistribution({ category, compact = false }) {
+  return (
+    <div className="run-category-status-groups">
+      {category.status_sets.map((statusSet) => {
+        const total = statusSet.statuses.reduce(
+          (sum, status) => sum + status.execution_count,
+          0,
+        );
+        if (statusSet.statuses.length === 0) {
+          return null;
+        }
+        const leadingStatus = [...statusSet.statuses].sort(
+          (left, right) => right.execution_count - left.execution_count,
+        )[0];
+        const leadingPercentage =
+          total > 0
+            ? Math.round((leadingStatus.execution_count / total) * 100)
+            : 0;
+        const distributionLabel = statusSet.statuses
+          .map(
+            (status) =>
+              `${status.status_name}: ${
+                total > 0
+                  ? Math.round((status.execution_count / total) * 100)
+                  : 0
+              }%`,
+          )
+          .join(", ");
+        const tooltip = compact
+          ? `${category.category_name} · ${category.test_suite_name}. Status set ${statusSet.status_set_id}: ${distributionLabel}`
+          : `Status set ${statusSet.status_set_id}. ${distributionLabel}`;
+
+        return (
+          <div
+            className={`run-category-status-group${compact ? ' is-compact' : ''}`}
+            key={statusSet.status_set_id}
+          >
+            <div
+              className="run-category-status-distribution"
+              role="img"
+              aria-label={`Status distribution for category ${category.category_name}, set ${statusSet.status_set_id}: ${distributionLabel}`}
+              title={tooltip}
+            >
+              {statusSet.statuses.map((status) => (
+                <span
+                  key={status.status_id ?? "unclassified"}
+                  title={`${compact ? `${category.category_name} · ${category.test_suite_name}. ` : ''}${status.status_name}: ${status.execution_count} (${total > 0 ? Math.round((status.execution_count / total) * 100) : 0}%)`}
+                  style={{
+                    width: `${total > 0 ? (status.execution_count / total) * 100 : 0}%`,
+                    backgroundColor: status.background_color || "#c8cdd1",
+                  }}
+                />
+              ))}
+              {!compact && (
+                <strong className="run-category-status-leading">
+                  {leadingStatus.status_name} · {leadingPercentage}%
+                </strong>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function ExecutionDetailsDialog({
   run,
   execution,
@@ -324,6 +408,9 @@ function ExecutionDetailsDialog({
     execution.status_id === null ? '' : String(execution.status_id),
   );
   const [actualResult, setActualResult] = useState(execution.actual_result || '');
+  const [transitionState, setTransitionState] = useState(
+    execution.running ? 'Paused' : 'In progress',
+  );
   const [environmentDraft, setEnvironmentDraft] = useState(
     execution.environment || {},
   );
@@ -361,27 +448,12 @@ function ExecutionDetailsDialog({
     }
 
     const updateFooterProgress = () => {
-      if (!content) {
-        footer.style.setProperty('--footer-progress', '1');
-        footer.style.setProperty('--footer-icon-opacity', '0');
-        footer.style.setProperty('--footer-icon-width', '0px');
-        footer.style.setProperty('--footer-label-width', '160px');
-        footer.style.setProperty('--footer-height', '46px');
-        footer.style.setProperty('--footer-gap', '8px');
-        footer.style.setProperty('--footer-padding', '12px');
-        footer.style.setProperty('--footer-button-height', '40px');
-        footer.style.setProperty('--footer-button-gap', '8px');
-        footer.style.setProperty('--footer-button-padding', '16px');
-        footer.style.setProperty('--footer-font-size', '12px');
-        return;
-      }
-
-      const remainingScroll =
-        content.scrollHeight - content.clientHeight - content.scrollTop;
       const progress =
-        content.scrollHeight <= content.clientHeight
+        content &&
+        content.scrollHeight > content.clientHeight &&
+        content.scrollHeight - content.clientHeight - content.scrollTop <= 2
           ? 1
-          : Math.max(0, Math.min(1, 1 - remainingScroll / 220));
+          : 0;
       footer.style.setProperty('--footer-progress', String(progress));
       footer.style.setProperty('--footer-icon-opacity', String(1 - progress));
       footer.style.setProperty(
@@ -417,18 +489,10 @@ function ExecutionDetailsDialog({
     content?.addEventListener('scroll', updateFooterProgress, {
       passive: true,
     });
-    const resizeObserver = new ResizeObserver(updateFooterProgress);
-    if (content) {
-      resizeObserver.observe(content);
-      Array.from(content.children).forEach((child) =>
-        resizeObserver.observe(child),
-      );
-    }
     return () => {
       content?.removeEventListener('scroll', updateFooterProgress);
-      resizeObserver.disconnect();
     };
-  }, [loading, details, attachments.length, pendingAttachments.length, error]);
+  }, []);
 
   useEffect(() => {
     if (!executionSaved) {
@@ -460,6 +524,7 @@ function ExecutionDetailsDialog({
         setDetailsLoaded(true);
         setDetails(loadedDetails);
         setAttachments(loadedDetails.attachments || []);
+        setTransitionState(loadedDetails.running ? 'Paused' : 'In progress');
         setAssignedTo(
           loadedDetails.assigned_to === null
             ? ''
@@ -606,6 +671,21 @@ function ExecutionDetailsDialog({
     Boolean(run.started_at) &&
     !run.done_at &&
     Boolean(details.started_at) &&
+    details.running &&
+    details.valid &&
+    !details.completed_at;
+  const canPause =
+    Boolean(run.started_at) &&
+    !run.done_at &&
+    Boolean(details.started_at) &&
+    details.running &&
+    details.valid &&
+    !details.completed_at;
+  const canResume =
+    Boolean(run.started_at) &&
+    !run.done_at &&
+    Boolean(details.started_at) &&
+    !details.running &&
     details.valid &&
     !details.completed_at;
   const canAssign =
@@ -790,7 +870,7 @@ function ExecutionDetailsDialog({
           'Set a status and enter an actual result before completing this execution.',
         );
       }
-      const saved = await saveExecution();
+      const saved = details.running ? await saveExecution() : details;
       const responses = await api.post(
         `/executions/${details.id}/complete`,
         {},
@@ -807,12 +887,54 @@ function ExecutionDetailsDialog({
       };
       setDetails(completed);
       onExecutionUpdated(completed.id, completed);
-      setStatusMessage('EXECUTION COMPLETED.');
+      onClose();
+    } catch (requestError) {
+      setError(requestError.message || 'Unable to complete execution.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRunningTransition = async (action) => {
+    setSaving(true);
+    setError('');
+    setStatusMessage('');
+    try {
+      if (!detailsLoaded) {
+        throw new Error('Load execution details successfully before changing its state.');
+      }
+      const state = transitionState.trim();
+      if (!state) {
+        throw new Error('Execution state cannot be empty.');
+      }
+
+      const currentDetails = action === 'pause' ? await saveExecution() : details;
+      const responses = await api.post(
+        `/executions/${details.id}/${action}`,
+        { state },
+      );
+      if (!Array.isArray(responses) || responses.length === 0) {
+        throw new Error(`The API did not return the ${action}d execution.`);
+      }
+      const transitioned = {
+        ...currentDetails,
+        ...responses[0],
+        revision_created_by_email: currentUser?.email || null,
+      };
+      setDetails(transitioned);
+      setTransitionState(action === 'pause' ? 'In progress' : 'Paused');
+      onExecutionUpdated(transitioned.id, transitioned);
+      setStatusMessage(
+        action === 'pause' ? 'EXECUTION PAUSED.' : 'EXECUTION RESUMED.',
+      );
       if (historyOpen) {
         await loadHistory();
       }
     } catch (requestError) {
-      setError(requestError.message || 'Unable to complete execution.');
+      setError(
+        requestError.message ||
+          `Unable to ${action} execution.`,
+      );
     } finally {
       setSaving(false);
     }
@@ -994,6 +1116,8 @@ function ExecutionDetailsDialog({
                           <div><dt>ASSIGNEE</dt><dd>{revision.assigned_to ?? 'UNASSIGNED'}</dd></div>
                           <div><dt>STARTED</dt><dd>{revision.started_at ? new Date(revision.started_at).toLocaleString() : 'NO'}</dd></div>
                           <div><dt>COMPLETED</dt><dd>{revision.completed_at ? new Date(revision.completed_at).toLocaleString() : 'NO'}</dd></div>
+                          <div><dt>RUNNING</dt><dd>{revision.running ? 'YES' : 'NO'}</dd></div>
+                          <div><dt>STATE</dt><dd>{revision.state || 'NOT SET'}</dd></div>
                           <div className="execution-history-attachments">
                             <dt>ATTACHMENTS</dt>
                             <dd>
@@ -1366,10 +1490,25 @@ function ExecutionDetailsDialog({
               <div><dt>LAST REVISION BY</dt><dd>{details.revision_created_by_email || (details.revision_created_by ? `USER ${details.revision_created_by}` : 'NO REVISION')}</dd></div>
               <div><dt>STATUS SET</dt><dd>{version?.status_set_id ? `#${version.status_set_id}` : 'NOT AVAILABLE'}</dd></div>
               <div><dt>STARTED AT</dt><dd>{details.started_at ? new Date(details.started_at).toLocaleString() : 'NOT STARTED'}</dd></div>
+              <div><dt>EXECUTION STATE</dt><dd>{details.running ? 'RUNNING' : 'STOPPED'} · {details.state || 'NOT SET'}</dd></div>
               <div><dt>LAST REVISION AT</dt><dd>{details.revision_created_at ? new Date(details.revision_created_at).toLocaleString() : 'NOT AVAILABLE'}</dd></div>
               <div><dt>COMPLETED AT</dt><dd>{details.completed_at ? new Date(details.completed_at).toLocaleString() : 'INCOMPLETE'}</dd></div>
               <div><dt>VALIDITY</dt><dd>{details.valid ? 'VALID' : 'INVALIDATED'}</dd></div>
             </dl>
+            {(canPause || canResume) && (
+              <label className="execution-dialog-field execution-dialog-transition-state">
+                <span>
+                  STATE AFTER {canPause ? 'PAUSING' : 'RESUMING'}
+                </span>
+                <input
+                  type="text"
+                  maxLength={255}
+                  value={transitionState}
+                  disabled={saving || !detailsLoaded}
+                  onChange={(event) => setTransitionState(event.target.value)}
+                />
+              </label>
+            )}
             <section>
               <h3>RELATED EXECUTIONS</h3>
               {(details.references || []).length === 0 ? (
@@ -1410,6 +1549,34 @@ function ExecutionDetailsDialog({
               <VscSave className="execution-dialog-action-icon" aria-hidden="true" />
               <span className="execution-dialog-action-label">
                 {saving ? 'SAVING...' : 'SAVE EXECUTION'}
+              </span>
+            </button>
+          )}
+          {canPause && (
+            <button
+              className="technical-button technical-button-secondary execution-dialog-action"
+              type="button"
+              disabled={saving || !detailsLoaded || !transitionState.trim()}
+              onClick={() => handleRunningTransition('pause')}
+              title="Save current changes and pause active-time accumulation"
+            >
+              <VscDebugPause className="execution-dialog-action-icon" aria-hidden="true" />
+              <span className="execution-dialog-action-label">
+                {saving ? 'PAUSING...' : 'PAUSE'}
+              </span>
+            </button>
+          )}
+          {canResume && (
+            <button
+              className="technical-button execution-dialog-action"
+              type="button"
+              disabled={saving || !detailsLoaded || !transitionState.trim()}
+              onClick={() => handleRunningTransition('resume')}
+              title="Resume active-time accumulation"
+            >
+              <VscDebugContinue className="execution-dialog-action-icon" aria-hidden="true" />
+              <span className="execution-dialog-action-label">
+                {saving ? 'RESUMING...' : 'RESUME'}
               </span>
             </button>
           )}
@@ -1496,6 +1663,12 @@ function RunExecutionsPage({ currentUser }) {
   const navigate = useNavigate();
   const [run, setRun] = useState(null);
   const [project, setProject] = useState(null);
+  const [runAnalytics, setRunAnalytics] = useState(null);
+  const [runAnalyticsLoading, setRunAnalyticsLoading] = useState(true);
+  const [runAnalyticsError, setRunAnalyticsError] = useState('');
+  const [runAnalyticsRetryKey, setRunAnalyticsRetryKey] = useState(0);
+  const [categoryAggregationsOpen, setCategoryAggregationsOpen] =
+    useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [retryKey, setRetryKey] = useState(0);
@@ -1521,9 +1694,126 @@ function RunExecutionsPage({ currentUser }) {
   const [environmentPreferencesOpen, setEnvironmentPreferencesOpen] =
     useState(false);
   const [preferencesError, setPreferencesError] = useState('');
-  const preferencesRef = useRef(null);
+  const runHeaderRef = useRef(null);
+  const runHeaderSlotRef = useRef(null);
+  const runHeaderElementRef = useRef(null);
+  const runHeaderContentRef = useRef(null);
+  const runCompactHeaderRef = useRef(null);
   const closePreferences = useCallback(() => setPreferencesOpen(false), []);
-  useClickOutside(preferencesRef, preferencesOpen, closePreferences);
+  useClickOutside(runHeaderRef, preferencesOpen, closePreferences);
+
+  useLayoutEffect(() => {
+    const slot = runHeaderSlotRef.current;
+    const header = runHeaderElementRef.current;
+    const content = runHeaderContentRef.current;
+    const compactHeader = runCompactHeaderRef.current;
+    if (!slot || !header || !content || !compactHeader) {
+      return undefined;
+    }
+    let frameId = 0;
+    let hideTimeoutId = 0;
+    const revealHysteresis = 8;
+    const transitionDuration = 500;
+    const getStickyTop = () => {
+      const shell = header.closest('.authenticated-shell');
+      return shell?.classList.contains('app-header-hidden')
+        ? 0
+        : 54;
+    };
+    const setCompactHeaderPosition = () => {
+      const rect = slot.getBoundingClientRect();
+      compactHeader.style.left = `${rect.left}px`;
+      compactHeader.style.width = `${rect.width}px`;
+    };
+    const showCompactHeader = () => {
+      if (hideTimeoutId) {
+        window.clearTimeout(hideTimeoutId);
+        hideTimeoutId = 0;
+      }
+      setCompactHeaderPosition();
+      delete compactHeader.dataset.hidden;
+      delete compactHeader.dataset.hiding;
+      compactHeader.dataset.visible = 'true';
+    };
+    const hideCompactHeader = () => {
+      if (
+        compactHeader.dataset.visible !== 'true' ||
+        compactHeader.dataset.hiding === 'true'
+      ) {
+        return;
+      }
+      delete compactHeader.dataset.visible;
+      compactHeader.dataset.hiding = 'true';
+      hideTimeoutId = window.setTimeout(() => {
+        hideTimeoutId = 0;
+        if (compactHeader.dataset.hiding === 'true') {
+          compactHeader.dataset.hidden = 'true';
+          delete compactHeader.dataset.hiding;
+        }
+      }, transitionDuration);
+    };
+
+    compactHeader.dataset.hidden = 'true';
+    const updateCompactHeader = () => {
+      const stickyTop = getStickyTop();
+      const headerBottom = header.getBoundingClientRect().bottom;
+      const isActive =
+        compactHeader.dataset.visible === 'true' ||
+        compactHeader.dataset.hiding === 'true';
+      const shouldShow = isActive
+        ? headerBottom <= stickyTop + revealHysteresis
+        : headerBottom <= stickyTop;
+      if (shouldShow) {
+        showCompactHeader();
+      } else {
+        hideCompactHeader();
+      }
+    };
+    const scheduleHeaderUpdate = () => {
+      if (frameId) {
+        return;
+      }
+      frameId = window.requestAnimationFrame(() => {
+        frameId = 0;
+        updateCompactHeader();
+      });
+    };
+    const handleResize = () => {
+      scheduleHeaderUpdate();
+    };
+
+    updateCompactHeader();
+    window.addEventListener('scroll', scheduleHeaderUpdate, { passive: true });
+    window.addEventListener('resize', handleResize);
+    const shell = header.closest('.authenticated-shell');
+    const shellObserver = shell
+      ? new MutationObserver(scheduleHeaderUpdate)
+      : null;
+    shellObserver?.observe(shell, {
+      attributes: true,
+      attributeFilter: ['class'],
+    });
+    const resizeObserver = new ResizeObserver(scheduleHeaderUpdate);
+    resizeObserver.observe(header);
+    resizeObserver.observe(content);
+    return () => {
+      window.removeEventListener('scroll', scheduleHeaderUpdate);
+      window.removeEventListener('resize', handleResize);
+      delete compactHeader.dataset.hidden;
+      delete compactHeader.dataset.visible;
+      delete compactHeader.dataset.hiding;
+      compactHeader.style.left = '';
+      compactHeader.style.width = '';
+      shellObserver?.disconnect();
+      resizeObserver.disconnect();
+      if (hideTimeoutId) {
+        window.clearTimeout(hideTimeoutId);
+      }
+      if (frameId) {
+        window.cancelAnimationFrame(frameId);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -1601,6 +1891,47 @@ function RunExecutionsPage({ currentUser }) {
       active = false;
     };
   }, [runId, retryKey]);
+
+  useEffect(() => {
+    let active = true;
+    if (!Number.isInteger(runId) || runId <= 0) {
+      setRunAnalyticsError('The selected run is invalid.');
+      setRunAnalyticsLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    setRunAnalytics(null);
+    setRunAnalyticsError('');
+    setRunAnalyticsLoading(true);
+    api
+      .post(`/analytics/runs/${runId}/categories/query`, {})
+      .then((response) => {
+        if (!Array.isArray(response) || response.length === 0) {
+          throw new Error('Run analytics returned an invalid response.');
+        }
+        if (active) {
+          setRunAnalytics(response[0]);
+        }
+      })
+      .catch((requestError) => {
+        if (active) {
+          setRunAnalyticsError(
+            requestError.message || 'Unable to load run analytics.',
+          );
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setRunAnalyticsLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [runId, runAnalyticsRetryKey]);
 
   const executions = useMemo(() => run?.executions || [], [run]);
   const environmentRegex = useMemo(
@@ -1995,6 +2326,7 @@ function RunExecutionsPage({ currentUser }) {
           }
         : currentRun,
     );
+    setRunAnalyticsRetryKey((current) => current + 1);
   };
 
   const assignExecutionsToMe = async (executionIds) => {
@@ -2029,17 +2361,31 @@ function RunExecutionsPage({ currentUser }) {
       ) {
         throw new Error('The API did not return every updated assignment.');
       }
-      responses.forEach((response) =>
-        updateExecution(response.id, {
-          assigned_to: response.assigned_to,
-          revision_number: response.revision_number,
-          revision_created_by: response.revision_created_by,
-          revision_created_by_email: currentUser.email,
-          revision_created_at: response.revision_created_at,
-          assigned_to_first_name: currentUser.first_name,
-          assigned_to_last_name: currentUser.last_name,
-          assigned_to_email: currentUser.email,
-        }),
+      const assignmentUpdates = new Map(
+        responses.map((response) => [
+          response.id,
+          {
+            assigned_to: response.assigned_to,
+            revision_number: response.revision_number,
+            revision_created_by: response.revision_created_by,
+            revision_created_by_email: currentUser.email,
+            revision_created_at: response.revision_created_at,
+            assigned_to_first_name: currentUser.first_name,
+            assigned_to_last_name: currentUser.last_name,
+            assigned_to_email: currentUser.email,
+          },
+        ]),
+      );
+      setRun((currentRun) =>
+        currentRun
+          ? {
+              ...currentRun,
+              executions: currentRun.executions.map((execution) => {
+                const updates = assignmentUpdates.get(execution.id);
+                return updates ? { ...execution, ...updates } : execution;
+              }),
+            }
+          : currentRun,
       );
       setSelectedExecutionIds((current) => {
         const next = new Set(current);
@@ -2085,6 +2431,8 @@ function RunExecutionsPage({ currentUser }) {
         started_at: responses[0].started_at,
         started_by: responses[0].started_by,
         assigned_to: responses[0].assigned_to,
+        running: responses[0].running,
+        state: responses[0].state,
         revision_number: responses[0].revision_number,
         revision_created_by: responses[0].revision_created_by,
         revision_created_by_email: currentUser?.email || null,
@@ -2127,24 +2475,60 @@ function RunExecutionsPage({ currentUser }) {
   const completedExecutionCount = executions.filter(
     (execution) => execution.completed_at,
   ).length;
+  const completionPercentage =
+    executions.length > 0
+      ? Math.round((completedExecutionCount / executions.length) * 100)
+      : 0;
+  const toggleCategoryAggregations = () => {
+    const shouldOpen = !categoryAggregationsOpen;
+    setCategoryAggregationsOpen(shouldOpen);
+  };
 
   return (
     <main className="dashboard-container run-executions-page">
-      <div className="run-execution-sticky-header">
+      <div className="run-execution-header-region" ref={runHeaderRef}>
+        <div
+          className="run-execution-header-slot"
+          ref={runHeaderSlotRef}
+        >
+          <div
+            className="run-execution-sticky-header"
+            ref={runHeaderElementRef}
+          >
+            <div
+              className="run-execution-header-expanded"
+              ref={runHeaderContentRef}
+            >
+        <div className="run-execution-breadcrumb-row">
         <button
           className="project-form-back"
           type="button"
           onClick={() => navigate(`/projects/${run?.project_id || ''}`)}
         >
-          &lt; BACK TO PROJECT RUNS
+          <VscChevronLeft aria-hidden="true" />
+          BACK
         </button>
+        <nav className="run-execution-breadcrumbs" aria-label="Breadcrumb">
+          <Link to="/projects">Projects</Link>
+          <span aria-hidden="true">/</span>
+          {run && (
+            <Link to={`/projects/${run.project_id}`}>
+              {project?.name || 'Project'}
+            </Link>
+          )}
+          <span aria-hidden="true">/</span>
+          {run && <Link to={`/projects/${run.project_id}`}>Runs</Link>}
+          <span aria-hidden="true">/</span>
+          <span aria-current="page">{run?.name || 'Run'}</span>
+        </nav>
+        </div>
         <header className="dashboard-heading">
-          <div>
-            <p className="eyebrow">TEST EXECUTION / RUN</p>
-            <h2>{run?.name || 'RUN EXECUTIONS'}</h2>
-            <p className="project-runs-client">
-              {project?.name || 'PROJECT'} · {completedExecutionCount} / {executions.length} COMPLETED
-            </p>
+        <div>
+          <h2 className="run-execution-title">
+            <span>{run?.name || 'RUN EXECUTIONS'}</span>
+            <span aria-hidden="true">·</span>
+            <span>{project?.name || 'PROJECT'}</span>
+          </h2>
           </div>
           <div className="run-execution-heading-actions">
             <button
@@ -2172,7 +2556,7 @@ function RunExecutionsPage({ currentUser }) {
               </span>
               <span>ASSIGNED TO ME</span>
             </button>
-          <div className="run-execution-preferences" ref={preferencesRef}>
+          <div className="run-execution-preferences">
             <button
               className="run-execution-preferences-trigger"
               type="button"
@@ -2293,6 +2677,138 @@ function RunExecutionsPage({ currentUser }) {
           </div>
         </header>
         {!loading && run && !error && (
+          <section
+            className="run-execution-analytics"
+            aria-label="Run execution summary"
+          >
+            <div className="run-execution-progress-card">
+              <div className="run-progress-line">
+                <span className="run-progress-label">RUN PROGRESS</span>
+                <strong className="run-progress-count">
+                  {completedExecutionCount}/{executions.length}
+                </strong>
+                <div
+                  className="run-execution-progress-track"
+                  role="progressbar"
+                  aria-label="Run completion"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={completionPercentage}
+                >
+                  <span style={{ width: `${completionPercentage}%` }} />
+                </div>
+                <strong className="run-progress-percent">
+                  {completionPercentage}%
+                </strong>
+              </div>
+              {runAnalytics && (
+                <div className="run-execution-timing-summary">
+                  <span>
+                    RUN SPAN:{' '}
+                    <strong>
+                      {formatExecutionDuration(runAnalytics.run_span_seconds)}
+                    </strong>
+                  </span>
+                  <span>
+                    TOTAL EFFORT:{' '}
+                    <strong>
+                      {formatExecutionDuration(runAnalytics.total_effort_seconds)}
+                    </strong>
+                  </span>
+                  <span
+                    className="run-execution-timing-info"
+                    role="img"
+                    title={`Timing coverage: ${runAnalytics.timing_coverage.usable_execution_count} of ${runAnalytics.timing_coverage.execution_count} executions. ${runAnalytics.timing_provisional ? 'Includes active work.' : ''}`}
+                    aria-label={`Timing coverage: ${runAnalytics.timing_coverage.usable_execution_count} of ${runAnalytics.timing_coverage.execution_count} executions`}
+                    tabIndex={0}
+                  >
+                    <VscInfo aria-hidden="true" />
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="run-execution-category-card">
+              <div className="run-execution-analytics-heading">
+                <h3>Details</h3>
+                <button
+                  className="run-execution-category-toggle"
+                  type="button"
+                  aria-expanded={categoryAggregationsOpen}
+                  aria-controls="run-execution-category-aggregations"
+                  onClick={toggleCategoryAggregations}
+                >
+                  {categoryAggregationsOpen ? (
+                    <VscChevronDown aria-hidden="true" />
+                  ) : (
+                    <VscChevronRight aria-hidden="true" />
+                  )}
+                  {categoryAggregationsOpen ? 'HIDE' : 'SHOW'}
+                </button>
+              </div>
+              {categoryAggregationsOpen && (
+                <div id="run-execution-category-aggregations">
+                  {runAnalyticsLoading && !runAnalytics && (
+                    <p className="run-execution-analytics-message">
+                      LOADING CATEGORY AGGREGATIONS
+                    </p>
+                  )}
+                  {runAnalyticsError && (
+                    <div className="run-execution-analytics-error" role="alert">
+                      <span>{runAnalyticsError}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRunAnalyticsRetryKey((current) => current + 1)
+                        }
+                      >
+                        RETRY
+                      </button>
+                    </div>
+                  )}
+                  {runAnalytics && runAnalytics.categories.length > 0 && (
+                    <div
+                      className="run-execution-category-list"
+                      role="list"
+                      aria-label="Category progress details"
+                    >
+                      {runAnalytics.categories.map((category) => (
+                        <article
+                          className="run-execution-category-summary"
+                          role="listitem"
+                          key={`${category.test_suite_id}-${category.category_id}`}
+                        >
+                          <div className="run-category-identity">
+                            <strong
+                              title={`${category.category_name} · ${category.test_suite_name}`}
+                            >
+                              <span>{category.category_name}</span>
+                              <small aria-hidden="true">·</small>
+                              <span>{category.test_suite_name}</span>
+                            </strong>
+                          </div>
+                          <span className="run-category-completion-count">
+                            {category.done_execution_count}/
+                            {category.all_execution_count}
+                          </span>
+                          <CategoryStatusDistribution category={category} />
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                  {!runAnalyticsLoading &&
+                    !runAnalyticsError &&
+                    runAnalytics?.categories.length === 0 && (
+                      <p className="run-execution-analytics-message">
+                        No categorized executions in this run.
+                      </p>
+                    )}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+        {!loading && run && !error && (
           <div className="run-execution-bulk-toolbar">
             <span>
               {selectedExecutionIds.size
@@ -2317,6 +2833,115 @@ function RunExecutionsPage({ currentUser }) {
             </button>
           </div>
         )}
+            </div>
+          </div>
+        </div>
+        <div
+          className="run-execution-compact-header"
+          ref={runCompactHeaderRef}
+          aria-hidden={loading || !run || Boolean(error)}
+        >
+          {!loading && run && !error && (
+            <>
+            <button
+              className="run-execution-compact-back"
+              type="button"
+              aria-label="Back to project runs"
+              title="Back to project runs"
+              onClick={() => navigate(`/projects/${run.project_id}`)}
+            >
+              <VscChevronLeft aria-hidden="true" />
+            </button>
+            <div className="run-execution-condensed-title">
+              <strong title={run.name}>{run.name}</strong>
+              <small title={project?.name || 'PROJECT'}>
+                {project?.name || 'PROJECT'}
+              </small>
+            </div>
+            <div className="run-execution-condensed-progress">
+              <span>
+                {completedExecutionCount}/{executions.length}
+              </span>
+              <div
+                className="run-execution-progress-track"
+                role="progressbar"
+                aria-label="Run completion"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={completionPercentage}
+              >
+                <span style={{ width: `${completionPercentage}%` }} />
+              </div>
+              <strong>{completionPercentage}%</strong>
+            </div>
+            {categoryAggregationsOpen && (
+              <div
+                className="run-execution-compact-categories"
+                role="list"
+                aria-label="Category status progress"
+              >
+                {runAnalytics?.categories.map((category) => (
+                  <div
+                    className="run-execution-compact-category"
+                    role="listitem"
+                    key={`${category.test_suite_id}-${category.category_id}`}
+                    title={`${category.category_name} · ${category.test_suite_name}`}
+                  >
+                    <CategoryStatusDistribution
+                      category={category}
+                      compact
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+            <button
+              className="run-execution-compact-action"
+              type="button"
+              aria-label="Assign selected executions to me"
+              title="Assign selected executions to me"
+              disabled={
+                !currentUser?.id ||
+                selectedExecutionIds.size === 0 ||
+                executionActionBusy
+              }
+              onClick={() =>
+                assignExecutionsToMe([...selectedExecutionIds])
+              }
+            >
+              <VscAccount aria-hidden="true" />
+            </button>
+            <button
+              className="run-execution-compact-action"
+              type="button"
+              aria-expanded={categoryAggregationsOpen}
+              aria-controls="run-execution-category-aggregations"
+              aria-label={
+                categoryAggregationsOpen ? 'Hide details' : 'Show details'
+              }
+              title={categoryAggregationsOpen ? 'Hide details' : 'Show details'}
+              onClick={toggleCategoryAggregations}
+            >
+              {categoryAggregationsOpen ? (
+                <VscChevronDown aria-hidden="true" />
+              ) : (
+                <VscChevronRight aria-hidden="true" />
+              )}
+            </button>
+            <button
+              className="run-execution-compact-action"
+              type="button"
+              aria-label="Run settings"
+              title="Run settings"
+              aria-expanded={preferencesOpen}
+              aria-controls="run-execution-preferences-panel"
+              onClick={() => setPreferencesOpen((open) => !open)}
+            >
+              <VscGear aria-hidden="true" />
+            </button>
+            </>
+          )}
+        </div>
       </div>
 
       {loading && <p className="table-message">LOADING EXECUTIONS...</p>}
@@ -2574,17 +3199,34 @@ function RunExecutionsPage({ currentUser }) {
                                           version?.test_suite_name ||
                                           'UNKNOWN SUITE'}
                                       </td>
-                                      <td>{assigneeLabel(execution)}</td>
+                                      <td>
+                                        <span
+                                          className="run-execution-assignee-label"
+                                          title={assigneeLabel(execution)}
+                                        >
+                                          {assigneeLabel(execution)}
+                                        </span>
+                                      </td>
                                       <td>
                                         <div className="project-run-actions">
                                           {execution.completed_at ? (
                                             <span className="run-execution-running">
                                               COMPLETED
                                             </span>
-                                          ) : execution.started_at ? (
+                                          ) : !execution.valid ? (
                                             <span className="run-execution-running">
-                                              RUNNING
+                                              INVALIDATED
                                             </span>
+                                          ) : execution.started_at ? (
+                                              <span
+                                                className="run-execution-running"
+                                                title={execution.state || (execution.running ? 'Running' : 'Stopped')}
+                                              >
+                                                <span>{execution.running ? 'RUNNING' : 'STOPPED'}</span>
+                                                <span className="run-execution-state-label">
+                                                  {execution.state || 'STATE UNKNOWN'}
+                                                </span>
+                                              </span>
                                           ) : !run.done_at && (
                                             assignedToMe ? (
                                               <button

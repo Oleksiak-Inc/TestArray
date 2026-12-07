@@ -22,7 +22,7 @@ from .v1.test_catalog import (
     test_cases,
     test_suites,
 )
-from .v1.test_execution import runs
+from .v1.test_execution import analytics, runs
 
 
 router = APIRouter()
@@ -42,5 +42,6 @@ router.include_router(statuses.router)
 router.include_router(test_cases.router)
 router.include_router(test_suites.router)
 router.include_router(runs.router)
+router.include_router(analytics.router)
 
 router.include_router(admin_ops.router)

@@ -12,6 +12,7 @@ from pydantic import (
     model_validator,
 )
 
+from app.backend.library.execution_states import ExecutionState
 from app.backend.schemas.test_catalog.statuses import StatusResponse
 from app.backend.schemas.common import PaginationQueryParams
 from app.backend.schemas.test_catalog.test_case_versions import (
@@ -113,6 +114,42 @@ class ExecutionGetServiceRequest(ExecutionGetRequest):
 class ExecutionStartServiceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    execution_id: int
+    user_id: int
+
+
+class ExecutionPauseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: str = Field(
+        default=ExecutionState.PAUSED,
+        min_length=1,
+        max_length=255,
+    )
+
+    @field_validator("state")
+    @classmethod
+    def require_non_whitespace_state(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Execution state must not be empty.")
+        return value
+
+
+class ExecutionPauseServiceRequest(ExecutionPauseRequest):
+    execution_id: int
+    user_id: int
+
+
+class ExecutionResumeRequest(ExecutionPauseRequest):
+    state: str = Field(
+        default=ExecutionState.IN_PROGRESS,
+        min_length=1,
+        max_length=255,
+    )
+
+
+class ExecutionResumeServiceRequest(ExecutionResumeRequest):
     execution_id: int
     user_id: int
 
@@ -295,6 +332,8 @@ class ExecutionReadResponse(BaseModel):
     started_at: datetime | None
     completed_at: datetime | None
     completed_by: int | None
+    running: bool
+    state: str
     revision_number: int
     revision_created_by: int
     revision_created_at: datetime
@@ -353,6 +392,8 @@ class ExecutionGetResponse(BaseModel):
     started_at: datetime | None
     completed_at: datetime | None
     completed_by: int | None
+    running: bool
+    state: str
     revision_number: int
     revision_created_by: int
     revision_created_by_email: str
@@ -368,6 +409,17 @@ class ExecutionStartResponse(BaseModel):
     started_at: datetime
     started_by: int
     assigned_to: int
+    running: bool
+    state: str
+    revision_number: int
+    revision_created_by: int
+    revision_created_at: datetime
+
+
+class ExecutionStateTransitionResponse(BaseModel):
+    id: int
+    running: bool
+    state: str
     revision_number: int
     revision_created_by: int
     revision_created_at: datetime
@@ -380,6 +432,8 @@ class ExecutionUpdateResponse(BaseModel):
     environment: dict[str, Any] | None
     completed_at: datetime | None
     completed_by: int | None
+    running: bool
+    state: str
     revision_number: int
     revision_created_by: int
     revision_created_at: datetime
@@ -394,6 +448,8 @@ class ExecutionCompleteResponse(BaseModel):
     actual_result: str | None
     environment: dict[str, Any] | None
     valid: bool
+    running: bool
+    state: str
     completed_at: datetime
     completed_by: int
     revision_number: int
@@ -416,6 +472,8 @@ class ExecutionHistoryResponse(BaseModel):
     started_by: int | None
     completed_at: datetime | None
     completed_by: int | None
+    running: bool
+    state: str
     status_id: int | None
     actual_result: str | None
     environment: dict[str, Any] | None
@@ -427,6 +485,8 @@ class ExecutionHistoryResponse(BaseModel):
 class ExecutionAssignmentResponse(BaseModel):
     id: int
     assigned_to: int | None
+    running: bool
+    state: str
     revision_number: int
     revision_created_by: int
     revision_created_at: datetime
