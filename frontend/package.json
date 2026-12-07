@@ -2,6 +2,7 @@
   "name": "frontend",
   "version": "0.1.0",
   "private": true,
+  "proxy": "http://backend:8000",
   "dependencies": {
     "ag-grid-community": "^36.2.0",
     "ag-grid-react": "^36.2.0",

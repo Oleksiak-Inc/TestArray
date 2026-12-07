@@ -8,7 +8,7 @@ export function setAuthSessionGeneration(generation) {
 
 async function request(
   path,
-  { method = "GET", body, headers, auth = true } = {}
+  { method = "GET", body, headers, auth = true, responseType = "text" } = {}
 ) {
   const requestSessionGeneration = authSessionGeneration;
   const isFormData =
@@ -40,19 +40,18 @@ async function request(
     throw error;
   }
 
-  const contentType = response.headers.get("content-type") || "";
-  const isJson = contentType.includes("application/json");
-  const responseBody = await response.text();
-  let data = responseBody;
-  if (isJson && responseBody) {
-    try {
-      data = JSON.parse(responseBody);
-    } catch {
-      // Keep the decoded response text so HTTP errors retain their message.
-    }
-  }
-
   if (!response.ok) {
+    const contentType = response.headers.get("content-type") || "";
+    const isJson = contentType.includes("application/json");
+    const responseBody = await response.text();
+    let data = responseBody;
+    if (isJson && responseBody) {
+      try {
+        data = JSON.parse(responseBody);
+      } catch {
+        // Keep the decoded response text when the body is not valid JSON.
+      }
+    }
     const message =
       data && (data.message || data.detail || data.error)
         ? data.message || data.detail || data.error
@@ -75,6 +74,22 @@ async function request(
     throw error;
   }
 
+  if (responseType === "blob") {
+    return response.blob();
+  }
+
+  const contentType = response.headers.get("content-type") || "";
+  const isJson = contentType.includes("application/json");
+  const responseBody = await response.text();
+  let data = responseBody;
+  if (isJson && responseBody) {
+    try {
+      data = JSON.parse(responseBody);
+    } catch {
+      // Keep the decoded response text when the body is not valid JSON.
+    }
+  }
+
   return data;
 }
 
@@ -90,6 +105,14 @@ export const api = {
       ...options,
       method: "POST",
       body,
+    }),
+
+  postBlob: (path, body, options) =>
+    request(path, {
+      ...options,
+      method: "POST",
+      body,
+      responseType: "blob",
     }),
 
   put: (path, body, options) =>

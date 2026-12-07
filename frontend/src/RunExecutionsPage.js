@@ -1685,6 +1685,18 @@ function RunExecutionsPage({ currentUser }) {
   const [selectedCategories, setSelectedCategories] = useState(null);
   const [selectedAssignees, setSelectedAssignees] = useState(null);
   const [selectedExecutionIds, setSelectedExecutionIds] = useState(new Set());
+  const [assignmentUsers, setAssignmentUsers] = useState([]);
+  const [assignmentUsersLoading, setAssignmentUsersLoading] = useState(false);
+  const [assignmentUsersError, setAssignmentUsersError] = useState('');
+  const [bulkAssigneeId, setBulkAssigneeId] = useState(
+    currentUser?.id ? String(currentUser.id) : '',
+  );
+  const [bulkAssigneeQuery, setBulkAssigneeQuery] = useState('');
+  const [bulkAssigneeOpen, setBulkAssigneeOpen] = useState(false);
+  const [bulkAssigneeActiveIndex, setBulkAssigneeActiveIndex] = useState(-1);
+  const [bulkActionsOpen, setBulkActionsOpen] = useState(true);
+  const [executionExportBusy, setExecutionExportBusy] = useState(false);
+  const [executionExportError, setExecutionExportError] = useState('');
   const [expandedEnvironments, setExpandedEnvironments] = useState(new Set());
   const [selectedExecutionId, setSelectedExecutionId] = useState(null);
   const [executionActionBusy, setExecutionActionBusy] = useState(false);
@@ -1698,8 +1710,11 @@ function RunExecutionsPage({ currentUser }) {
     useState(false);
   const [preferencesError, setPreferencesError] = useState('');
   const [headerScreenshotBusy, setHeaderScreenshotBusy] = useState(false);
+  const [headerScreenshotButtonFlash, setHeaderScreenshotButtonFlash] =
+    useState(false);
   const [headerScreenshotCopied, setHeaderScreenshotCopied] = useState(false);
   const [headerScreenshotError, setHeaderScreenshotError] = useState('');
+  const [headerScreenshotFlashKey, setHeaderScreenshotFlashKey] = useState(0);
   const runHeaderRef = useRef(null);
   const runHeaderSlotRef = useRef(null);
   const runHeaderElementRef = useRef(null);
@@ -1718,6 +1733,17 @@ function RunExecutionsPage({ currentUser }) {
     );
     return () => window.clearTimeout(timeoutId);
   }, [headerScreenshotCopied]);
+
+  useEffect(() => {
+    if (!headerScreenshotButtonFlash) {
+      return undefined;
+    }
+    const timeoutId = window.setTimeout(
+      () => setHeaderScreenshotButtonFlash(false),
+      1000,
+    );
+    return () => window.clearTimeout(timeoutId);
+  }, [headerScreenshotButtonFlash]);
 
   useLayoutEffect(() => {
     const slot = runHeaderSlotRef.current;
@@ -1911,6 +1937,87 @@ function RunExecutionsPage({ currentUser }) {
 
   useEffect(() => {
     let active = true;
+    if (!run?.project_id) {
+      setAssignmentUsers([]);
+      setAssignmentUsersLoading(false);
+      setAssignmentUsersError('');
+      setBulkAssigneeId('');
+      return () => {
+        active = false;
+      };
+    }
+
+    setAssignmentUsers([]);
+    setAssignmentUsersLoading(true);
+    setAssignmentUsersError('');
+    setBulkAssigneeId('');
+    setBulkAssigneeQuery('');
+    const loadProjectMembers = async () => {
+      const memberships = [];
+      const pageSize = 500;
+      for (let offset = 0; ; offset += pageSize) {
+        const page = await api.post('/project-memberships/query', {
+          queries: [{ project_id: [run.project_id] }],
+          offset,
+          limit: pageSize,
+        });
+        if (!Array.isArray(page)) {
+          throw new Error('Project membership query returned an invalid response.');
+        }
+        memberships.push(...page);
+        if (page.length < pageSize) {
+          break;
+        }
+      }
+
+      const usersById = new Map();
+      memberships.forEach((membership) => {
+        usersById.set(membership.user_id, {
+          id: membership.user_id,
+          first_name: membership.user_first_name,
+          last_name: membership.user_last_name,
+          email: membership.user_email,
+        });
+      });
+      const users = [...usersById.values()].sort((first, second) => {
+        if (first.id === currentUser?.id) return -1;
+        if (second.id === currentUser?.id) return 1;
+        const firstName = `${first.first_name || ''} ${first.last_name || ''} ${first.email || ''}`;
+        const secondName = `${second.first_name || ''} ${second.last_name || ''} ${second.email || ''}`;
+        return firstName.localeCompare(secondName);
+      });
+
+      if (active) {
+        setAssignmentUsers(users);
+        setBulkAssigneeId(
+          users.some((user) => user.id === currentUser?.id)
+            ? String(currentUser.id)
+            : '',
+        );
+      }
+    };
+
+    loadProjectMembers()
+      .catch((requestError) => {
+        if (active) {
+          setAssignmentUsersError(
+            requestError.message || 'Unable to load project members.',
+          );
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setAssignmentUsersLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [run?.project_id, currentUser?.id]);
+
+  useEffect(() => {
+    let active = true;
     if (!Number.isInteger(runId) || runId <= 0) {
       setRunAnalyticsError('The selected run is invalid.');
       setRunAnalyticsLoading(false);
@@ -1992,6 +2099,12 @@ function RunExecutionsPage({ currentUser }) {
   }, [runId, runAnalyticsRetryKey]);
 
   const executions = useMemo(() => run?.executions || [], [run]);
+  const allExecutionsSelected =
+    executions.length > 0 &&
+    executions.every((execution) => selectedExecutionIds.has(execution.id));
+  const someExecutionsSelected =
+    !allExecutionsSelected &&
+    executions.some((execution) => selectedExecutionIds.has(execution.id));
   const environmentRegex = useMemo(
     () => compileRegex(environmentSearch),
     [environmentSearch],
@@ -2437,8 +2550,11 @@ function RunExecutionsPage({ currentUser }) {
     setRunAnalyticsRetryKey((current) => current + 1);
   };
 
-  const assignExecutionsToMe = async (executionIds) => {
-    if (!currentUser?.id || executionActionBusy || executionIds.length === 0) {
+  const assignExecutionsToUser = async (
+    executionIds,
+    assignee = currentUser,
+  ) => {
+    if (!assignee?.id || executionActionBusy || executionIds.length === 0) {
       return;
     }
     const eligibleExecutionIds = [
@@ -2461,7 +2577,7 @@ function RunExecutionsPage({ currentUser }) {
     try {
       const responses = await api.post('/executions/assign', {
         execution_ids: eligibleExecutionIds,
-        assigned_to: currentUser.id,
+        assigned_to: assignee.id,
       });
       if (
         !Array.isArray(responses) ||
@@ -2476,11 +2592,11 @@ function RunExecutionsPage({ currentUser }) {
             assigned_to: response.assigned_to,
             revision_number: response.revision_number,
             revision_created_by: response.revision_created_by,
-            revision_created_by_email: currentUser.email,
+            revision_created_by_email: currentUser?.email || null,
             revision_created_at: response.revision_created_at,
-            assigned_to_first_name: currentUser.first_name,
-            assigned_to_last_name: currentUser.last_name,
-            assigned_to_email: currentUser.email,
+            assigned_to_first_name: assignee.first_name,
+            assigned_to_last_name: assignee.last_name,
+            assigned_to_email: assignee.email,
           },
         ]),
       );
@@ -2509,6 +2625,81 @@ function RunExecutionsPage({ currentUser }) {
     }
   };
 
+  const downloadSelectedExecutions = async () => {
+    const executionIds = [...selectedExecutionIds];
+    if (executionExportBusy || executionIds.length === 0) {
+      return;
+    }
+    setExecutionExportBusy(true);
+    setExecutionExportError('');
+    try {
+      const csvFile = await api.postBlob('/executions/export/csv', {
+        execution_ids: executionIds,
+      });
+      const objectUrl = URL.createObjectURL(csvFile);
+      const downloadLink = document.createElement('a');
+      const safeRunName = (run?.name || 'run')
+        .replace(/[^a-z0-9._-]+/gi, '_')
+        .replace(/^_+|_+$/g, '');
+      const now = new Date();
+      const timestamp = [
+        String(now.getFullYear()).slice(-2),
+        String(now.getMonth() + 1).padStart(2, '0'),
+        String(now.getDate()).padStart(2, '0'),
+        String(now.getHours()).padStart(2, '0'),
+        String(now.getMinutes()).padStart(2, '0'),
+        String(now.getSeconds()).padStart(2, '0'),
+      ].join('');
+      downloadLink.href = objectUrl;
+      downloadLink.download = `${safeRunName || 'run'}-executions-${timestamp}.csv`;
+      downloadLink.style.display = 'none';
+      document.body.append(downloadLink);
+      downloadLink.click();
+      downloadLink.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (requestError) {
+      setExecutionExportError(
+        requestError.message || 'Unable to export selected executions.',
+      );
+    } finally {
+      setExecutionExportBusy(false);
+    }
+  };
+
+  const bulkAssigneeLabel = (user) => {
+    const name = [user.first_name, user.last_name].filter(Boolean).join(' ');
+    const label = name || user.email || `USER ${user.id}`;
+    return user.id === currentUser?.id
+      ? `You (${label})${user.email && name ? ` · ${user.email}` : ''}`
+      : `${label}${user.email && name ? ` · ${user.email}` : ''}`;
+  };
+  const bulkAssigneeOptions = assignmentUsers.filter((user) =>
+    bulkAssigneeLabel(user)
+      .toLocaleLowerCase()
+      .includes(bulkAssigneeQuery.trim().toLocaleLowerCase()),
+  );
+  const selectedBulkAssignee = assignmentUsers.find(
+    (user) => String(user.id) === bulkAssigneeId,
+  );
+  const assignableSelectedExecutionIds = [...selectedExecutionIds].filter(
+    (executionId) => {
+      const execution = executions.find((item) => item.id === executionId);
+      return (
+        execution &&
+        !run?.done_at &&
+        !execution.started_at &&
+        !execution.completed_at &&
+        execution.valid
+      );
+    },
+  );
+  const selectBulkAssignee = (user) => {
+    setBulkAssigneeId(String(user.id));
+    setBulkAssigneeQuery(bulkAssigneeLabel(user));
+    setBulkAssigneeOpen(false);
+    setBulkAssigneeActiveIndex(-1);
+  };
+
   const toggleExecutionSelection = (executionId) => {
     setSelectedExecutionIds((current) => {
       const next = new Set(current);
@@ -2519,6 +2710,12 @@ function RunExecutionsPage({ currentUser }) {
       }
       return next;
     });
+  };
+
+  const setAllExecutionsSelected = (selected) => {
+    setSelectedExecutionIds(
+      selected ? new Set(executions.map((execution) => execution.id)) : new Set(),
+    );
   };
 
   const startExecution = async (execution) => {
@@ -2607,7 +2804,9 @@ function RunExecutionsPage({ currentUser }) {
       return;
     }
 
+    const screenshotStartedAt = Date.now();
     setHeaderScreenshotBusy(true);
+    setHeaderScreenshotButtonFlash(true);
     setHeaderScreenshotCopied(false);
     setHeaderScreenshotError('');
     try {
@@ -2618,7 +2817,7 @@ function RunExecutionsPage({ currentUser }) {
         ignoreElements: (element) =>
           element.matches(
             'button, .run-execution-breadcrumb-row, ' +
-              '.run-execution-heading-actions, .run-execution-bulk-toolbar',
+                '.run-execution-heading-actions, .run-execution-bulk-panel',
           ),
       });
       const image = await new Promise((resolve, reject) => {
@@ -2633,7 +2832,15 @@ function RunExecutionsPage({ currentUser }) {
       await navigator.clipboard.write([
         new ClipboardItem({ 'image/png': image }),
       ]);
+      const remainingButtonFlashTime =
+        1000 - (Date.now() - screenshotStartedAt);
+      if (remainingButtonFlashTime > 0) {
+        await new Promise((resolve) =>
+          window.setTimeout(resolve, remainingButtonFlashTime),
+        );
+      }
       setHeaderScreenshotCopied(true);
+      setHeaderScreenshotFlashKey((current) => current + 1);
     } catch (screenshotError) {
       const message =
         screenshotError instanceof Error
@@ -2705,7 +2912,9 @@ function RunExecutionsPage({ currentUser }) {
           <div className="run-execution-heading-actions">
             <div className="run-execution-copy-header-control">
               <button
-                className="run-execution-copy-header"
+                className={`run-execution-copy-header${
+                  headerScreenshotButtonFlash ? ' is-capturing' : ''
+                }`}
                 type="button"
                 aria-label={
                   headerScreenshotBusy
@@ -3160,31 +3369,6 @@ function RunExecutionsPage({ currentUser }) {
             </div>
           </section>
         )}
-        {!loading && run && !error && (
-          <div className="run-execution-bulk-toolbar">
-            <span>
-              {selectedExecutionIds.size
-                ? `${selectedExecutionIds.size} SELECTED`
-                : 'SELECT TEST CASES TO ASSIGN'}
-            </span>
-            <button
-              className="run-execution-assign-selected"
-              type="button"
-              aria-label="Assign selected executions to me"
-              title="Assign selected executions to me"
-              disabled={
-                !currentUser?.id ||
-                selectedExecutionIds.size === 0 ||
-                executionActionBusy
-              }
-              onClick={() =>
-                assignExecutionsToMe([...selectedExecutionIds])
-              }
-            >
-              <VscAccount aria-hidden="true" />
-            </button>
-          </div>
-        )}
             </div>
           </div>
         </div>
@@ -3229,22 +3413,6 @@ function RunExecutionsPage({ currentUser }) {
             <button
               className="run-execution-compact-action"
               type="button"
-              aria-label="Assign selected executions to me"
-              title="Assign selected executions to me"
-              disabled={
-                !currentUser?.id ||
-                selectedExecutionIds.size === 0 ||
-                executionActionBusy
-              }
-              onClick={() =>
-                assignExecutionsToMe([...selectedExecutionIds])
-              }
-            >
-              <VscAccount aria-hidden="true" />
-            </button>
-            <button
-              className="run-execution-compact-action"
-              type="button"
               aria-expanded={categoryAggregationsOpen}
               aria-controls="run-execution-category-aggregations"
               aria-label={
@@ -3275,6 +3443,259 @@ function RunExecutionsPage({ currentUser }) {
         </div>
       </div>
 
+      {!loading && run && !error && (
+        <details
+          className="run-execution-bulk-panel"
+          open={bulkActionsOpen}
+          onToggle={(event) => {
+            const isOpen = event.currentTarget.open;
+            setBulkActionsOpen(isOpen);
+            if (!isOpen) {
+              setBulkAssigneeOpen(false);
+              setBulkAssigneeActiveIndex(-1);
+              if (selectedBulkAssignee) {
+                setBulkAssigneeQuery(
+                  bulkAssigneeLabel(selectedBulkAssignee),
+                );
+              }
+            }
+          }}
+        >
+          <summary className="run-execution-bulk-summary">
+            <span>Selected executions</span>
+            <span className="run-execution-bulk-selection-count">
+              {selectedExecutionIds.size} execution
+              {selectedExecutionIds.size === 1 ? '' : 's'} selected
+            </span>
+          </summary>
+          <div className="run-execution-bulk-content">
+            <section
+              className="run-execution-bulk-section"
+              aria-labelledby="run-execution-bulk-assignment-title"
+            >
+              <h3 id="run-execution-bulk-assignment-title">Assignment</h3>
+              <p>Assign eligible selected executions to a project member.</p>
+              <div className="run-execution-bulk-assignment-controls">
+                <div
+                  className="run-execution-bulk-assignee"
+                  onBlur={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget)) {
+                      setBulkAssigneeOpen(false);
+                      setBulkAssigneeActiveIndex(-1);
+                      if (selectedBulkAssignee) {
+                        setBulkAssigneeQuery(
+                          bulkAssigneeLabel(selectedBulkAssignee),
+                        );
+                      }
+                    }
+                  }}
+                >
+                  <input
+                    id="run-execution-bulk-assignee"
+                    role="combobox"
+                    aria-haspopup="listbox"
+                    aria-label="Search project members to assign executions"
+                    aria-autocomplete="list"
+                    aria-expanded={bulkAssigneeOpen}
+                    aria-controls="run-execution-bulk-assignee-options"
+                    aria-activedescendant={
+                      bulkAssigneeOpen && bulkAssigneeActiveIndex >= 0
+                        ? `run-execution-bulk-assignee-option-${bulkAssigneeActiveIndex}`
+                        : undefined
+                    }
+                    autoComplete="off"
+                    disabled={
+                      assignmentUsersLoading || assignmentUsers.length === 0
+                    }
+                    placeholder={
+                      assignmentUsersLoading
+                        ? 'Loading project members…'
+                        : 'Search project members'
+                    }
+                    value={
+                      bulkAssigneeOpen
+                        ? bulkAssigneeQuery
+                        : selectedBulkAssignee
+                          ? bulkAssigneeLabel(selectedBulkAssignee)
+                          : bulkAssigneeQuery
+                    }
+                    onFocus={() => {
+                      if (bulkAssigneeId) {
+                        setBulkAssigneeQuery('');
+                      }
+                      setBulkAssigneeOpen(true);
+                      setBulkAssigneeActiveIndex(-1);
+                    }}
+                    onClick={() => setBulkAssigneeOpen(true)}
+                    onChange={(event) => {
+                      setBulkAssigneeQuery(event.target.value);
+                      setBulkAssigneeId('');
+                      setBulkAssigneeOpen(true);
+                      setBulkAssigneeActiveIndex(-1);
+                    }}
+                    onKeyDown={(event) => {
+                      if (
+                        event.key === 'ArrowDown' ||
+                        event.key === 'ArrowUp'
+                      ) {
+                        event.preventDefault();
+                        setBulkAssigneeOpen(true);
+                        setBulkAssigneeActiveIndex((current) => {
+                          if (bulkAssigneeOptions.length === 0) return -1;
+                          if (current < 0) {
+                            return event.key === 'ArrowDown'
+                              ? 0
+                              : bulkAssigneeOptions.length - 1;
+                          }
+                          const direction = event.key === 'ArrowDown' ? 1 : -1;
+                          return (
+                            current +
+                            direction +
+                            bulkAssigneeOptions.length
+                          ) % bulkAssigneeOptions.length;
+                        });
+                      } else if (
+                        event.key === 'Enter' &&
+                        bulkAssigneeOpen &&
+                        bulkAssigneeActiveIndex >= 0
+                      ) {
+                        event.preventDefault();
+                        const user =
+                          bulkAssigneeOptions[bulkAssigneeActiveIndex];
+                        if (user) {
+                          selectBulkAssignee(user);
+                        }
+                      } else if (
+                        event.key === 'Escape' &&
+                        bulkAssigneeOpen
+                      ) {
+                        event.preventDefault();
+                        setBulkAssigneeOpen(false);
+                        setBulkAssigneeActiveIndex(-1);
+                        if (selectedBulkAssignee) {
+                          setBulkAssigneeQuery(
+                            bulkAssigneeLabel(selectedBulkAssignee),
+                          );
+                        }
+                      }
+                    }}
+                  />
+                  <div
+                    className="run-execution-bulk-assignee-options"
+                    id="run-execution-bulk-assignee-options"
+                    role="listbox"
+                    hidden={!bulkAssigneeOpen}
+                  >
+                    {bulkAssigneeOptions.length > 0 ? (
+                      bulkAssigneeOptions.map((user, index) => (
+                        <div
+                          key={user.id}
+                          id={`run-execution-bulk-assignee-option-${index}`}
+                          className={
+                            index === bulkAssigneeActiveIndex
+                              ? 'run-execution-bulk-assignee-option is-active'
+                              : 'run-execution-bulk-assignee-option'
+                          }
+                          role="option"
+                          aria-selected={String(user.id) === bulkAssigneeId}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => selectBulkAssignee(user)}
+                        >
+                          {bulkAssigneeLabel(user)}
+                        </div>
+                      ))
+                    ) : (
+                      <div className="run-execution-bulk-assignee-empty">
+                        No matching project members.
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <button
+                  className="technical-button run-execution-bulk-action"
+                  type="button"
+                  disabled={
+                    assignableSelectedExecutionIds.length === 0 ||
+                    !selectedBulkAssignee ||
+                    assignmentUsersLoading ||
+                    executionActionBusy
+                  }
+                  onClick={() =>
+                    assignExecutionsToUser(
+                      [...selectedExecutionIds],
+                      selectedBulkAssignee,
+                    )
+                  }
+                >
+                  {executionActionBusy ? 'ASSIGNING…' : 'ASSIGN'}
+                </button>
+              </div>
+              {assignmentUsersError && (
+                <p className="run-execution-bulk-error" role="alert">
+                  {assignmentUsersError}
+                </p>
+              )}
+              {!assignmentUsersLoading &&
+                !assignmentUsersError &&
+                assignmentUsers.length === 0 && (
+                  <p className="run-execution-bulk-note">
+                    No project members are available for assignment.
+                  </p>
+                )}
+            </section>
+            <section
+              className="run-execution-bulk-section run-execution-bulk-export"
+              aria-labelledby="run-execution-bulk-export-title"
+            >
+              <h3 id="run-execution-bulk-export-title">CSV export</h3>
+              <p>
+                Download selected test-case details and execution data in one
+                CSV.
+              </p>
+              <button
+                className="technical-button technical-button-secondary run-execution-bulk-action"
+                type="button"
+                disabled={
+                  selectedExecutionIds.size === 0 || executionExportBusy
+                }
+                onClick={downloadSelectedExecutions}
+              >
+                {executionExportBusy ? 'PREPARING CSV…' : 'DOWNLOAD CSV'}
+              </button>
+              {executionExportError && (
+                <p className="run-execution-bulk-error" role="alert">
+                  {executionExportError}
+                </p>
+              )}
+            </section>
+          </div>
+        </details>
+      )}
+
+      {!loading && run && !error && (
+        <div className="run-execution-selection-toolbar">
+          <label className="run-execution-select-all">
+            <input
+              type="checkbox"
+              aria-label="Select all executions"
+              checked={allExecutionsSelected}
+              ref={(checkbox) => {
+                if (checkbox) {
+                  checkbox.indeterminate = someExecutionsSelected;
+                }
+              }}
+              onChange={(event) =>
+                setAllExecutionsSelected(event.target.checked)
+              }
+            />
+            <span>Select all executions</span>
+          </label>
+          <span className="run-execution-bulk-selection-count">
+            {selectedExecutionIds.size} of {executions.length} selected
+          </span>
+        </div>
+      )}
+
       {loading && <p className="table-message">LOADING EXECUTIONS...</p>}
       {error && (
         <div className="table-message error-message" role="alert">
@@ -3289,6 +3710,14 @@ function RunExecutionsPage({ currentUser }) {
             </button>
           )}
         </div>
+      )}
+      {headerScreenshotFlashKey > 0 && (
+        <div
+          key={headerScreenshotFlashKey}
+          className="run-execution-camera-flash"
+          aria-hidden="true"
+          onAnimationEnd={() => setHeaderScreenshotFlashKey(0)}
+        />
       )}
       {!loading && run && !error && (
         <>
@@ -3506,9 +3935,8 @@ function RunExecutionsPage({ currentUser }) {
                                       <td>
                                         <input
                                           type="checkbox"
-                                          aria-label={`Select ${caseName} for bulk assignment`}
+                                          aria-label={`Select ${caseName} for bulk actions`}
                                           checked={selectedExecutionIds.has(execution.id)}
-                                          disabled={!canAssign}
                                           onChange={() =>
                                             toggleExecutionSelection(execution.id)
                                           }
@@ -3583,7 +4011,7 @@ function RunExecutionsPage({ currentUser }) {
                                                 title="Assign this execution to me"
                                                 disabled={!canAssign || executionActionBusy}
                                                 onClick={() =>
-                                                  assignExecutionsToMe([execution.id])
+                                                  assignExecutionsToUser([execution.id])
                                                 }
                                               >
                                                 <VscAccount aria-hidden="true" />

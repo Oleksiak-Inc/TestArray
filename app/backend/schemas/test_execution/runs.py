@@ -111,6 +111,31 @@ class ExecutionGetServiceRequest(ExecutionGetRequest):
     user_id: int
 
 
+class ExecutionGetManyServiceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    execution_ids: list[int] = Field(min_length=1)
+    user_id: int
+
+
+class ExecutionCSVExportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    execution_ids: list[int] = Field(min_length=1)
+
+    @field_validator("execution_ids")
+    @classmethod
+    def require_unique_positive_execution_ids(
+        cls,
+        value: list[int],
+    ) -> list[int]:
+        if any(execution_id <= 0 for execution_id in value):
+            raise ValueError("Execution IDs must be positive.")
+        if len(set(value)) != len(value):
+            raise ValueError("Execution IDs must be unique.")
+        return value
+
+
 class ExecutionStartServiceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

@@ -1,6 +1,8 @@
+import json
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -10,8 +12,10 @@ from app.backend.schemas.test_execution.analytics import (
     ExecutionStatusCountResponse,
     ExecutionStatusSetCountResponse,
     ExecutionTimingCoverageResponse,
+    EnvironmentExecutionAggregateResponse,
     ProjectRunUserAggregateResponse,
     RunCategoryAggregateResponse,
+    RunEnvironmentAggregateResponse,
     UserRunExecutionAggregateResponse,
 )
 from app.backend.services.test_catalog.visibility_queries import (
@@ -38,6 +42,7 @@ from app.database.model.test_execution.runs import Runs
 class _ExecutionHistory:
     execution_id: int
     status_set_id: int
+    environment_shape_id: int | None
     category: Categories
     suite: TestSuites
     revisions: list["_RevisionData"] = field(default_factory=list)
@@ -61,6 +66,7 @@ class _RevisionData:
     completed_at: datetime | None
     status_id: int | None
     assigned_to: int | None
+    environment: dict[str, Any] | None
 
 
 @dataclass
@@ -74,6 +80,17 @@ class _StatusCount:
 class _CategoryCounts:
     category: Categories
     suite: TestSuites
+    done_execution_count: int = 0
+    all_execution_count: int = 0
+    status_sets: dict[int, dict[int | None, _StatusCount]] = field(
+        default_factory=dict
+    )
+
+
+@dataclass
+class _EnvironmentCounts:
+    environment_shape_id: int | None
+    environment: dict[str, Any] | None
     done_execution_count: int = 0
     all_execution_count: int = 0
     status_sets: dict[int, dict[int | None, _StatusCount]] = field(
@@ -289,6 +306,190 @@ class ExecutionAnalyticsService:
             )
         ]
 
+    def run_environments(
+        self,
+        run_id: int,
+        user_id: int,
+        completed_from: date | None = None,
+        completed_to: date | None = None,
+    ) -> list[RunEnvironmentAggregateResponse]:
+        readable_project_ids = self.project_permission_queries.projects_with_permission(
+            user_id=user_id,
+            permission=ProjectPermission.TEST_EXECUTION_READ_SCOPED,
+        )
+        rows = self._execution_rows(
+            filters=(
+                Runs.id == run_id,
+                Runs.project_id.in_(readable_project_ids),
+            ),
+            order_by=(Executions.id, ExecutionRevisions.revision_number),
+            include_environment=True,
+        )
+        if not rows:
+            raise ProjectPermissionDenied(
+                "Run does not exist or is not accessible."
+            )
+
+        run = rows[0][0]
+        histories = self._group_execution_histories(
+            rows,
+            include_environment=True,
+        )
+        category_ids = {history.category.id for history in histories.values()}
+        visible_category_ids = {
+            category_id
+            for (category_id,) in visible_categories_query(
+                self.db,
+                self.project_permission_queries,
+                user_id,
+            )
+            .filter(Categories.id.in_(category_ids))
+            .with_entities(Categories.id)
+            .all()
+        } if category_ids else set()
+        if category_ids != visible_category_ids:
+            raise ProjectPermissionDenied(
+                "Run does not exist or is not accessible."
+            )
+
+        has_completion_range = (
+            completed_from is not None or completed_to is not None
+        )
+        activity_history_ids = {
+            history.execution_id
+            for history in histories.values()
+            if not has_completion_range
+            or _completion_in_range(history, completed_from, completed_to)
+        }
+        activity_histories = [
+            history
+            for history in histories.values()
+            if history.execution_id in activity_history_ids
+        ]
+        status_ids = {
+            history.latest.status_id
+            for history in histories.values()
+            if history.latest.status_id is not None
+        }
+        statuses_by_id = {
+            status.id: status
+            for status in self.db.query(Statuses)
+            .filter(Statuses.id.in_(status_ids))
+            .all()
+        } if status_ids else {}
+
+        counts_by_environment: dict[
+            tuple[int | None, str], _EnvironmentCounts
+        ] = {}
+        for history in histories.values():
+            latest = history.latest
+            if latest.status_id is not None:
+                status = statuses_by_id.get(latest.status_id)
+                if status is None or status.status_set_id != history.status_set_id:
+                    raise RuntimeError(
+                        "Execution revision status does not belong to its "
+                        f"test-case version status set (execution {history.execution_id})."
+                    )
+
+            environment = latest.environment
+            if environment is not None and not isinstance(environment, dict):
+                raise RuntimeError(
+                    f"Execution {history.execution_id} has an invalid environment."
+                )
+            environment_key = json.dumps(
+                environment,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            group_key = (history.environment_shape_id, environment_key)
+            counts = counts_by_environment.setdefault(
+                group_key,
+                _EnvironmentCounts(
+                    environment_shape_id=history.environment_shape_id,
+                    environment=environment,
+                ),
+            )
+            counts.all_execution_count += 1
+            if (
+                latest.completed_at is not None
+                and history.execution_id in activity_history_ids
+            ):
+                counts.done_execution_count += 1
+            status_counts = counts.status_sets.setdefault(
+                history.status_set_id,
+                {},
+            )
+            status_id = latest.status_id
+            status_count = status_counts.setdefault(
+                status_id,
+                _StatusCount(
+                    name=(
+                        statuses_by_id[status_id].name
+                        if status_id is not None
+                        else "unclassified"
+                    ),
+                    background_color=(
+                        statuses_by_id[status_id].background_color
+                        if status_id is not None
+                        else None
+                    ),
+                ),
+            )
+            status_count.execution_count += 1
+
+        environments = []
+        for _, counts in sorted(
+            counts_by_environment.items(),
+            key=lambda item: (
+                item[0][0] is not None,
+                item[0][0] or 0,
+                item[0][1],
+            ),
+        ):
+            status_sets = _status_set_responses(counts.status_sets)
+            environments.append(
+                EnvironmentExecutionAggregateResponse(
+                    environment_shape_id=counts.environment_shape_id,
+                    environment=counts.environment,
+                    done_execution_count=counts.done_execution_count,
+                    all_execution_count=counts.all_execution_count,
+                    status_sets=status_sets,
+                )
+            )
+
+        query_time = datetime.now(timezone.utc)
+        all_execution_intervals: list[tuple[datetime, datetime]] = []
+        usable_execution_count = 0
+        timing_provisional = False
+        for history in activity_histories:
+            timing = _execution_timing(history, run, query_time)
+            if timing.usable:
+                usable_execution_count += 1
+                all_execution_intervals.extend(timing.intervals)
+                timing_provisional = timing_provisional or timing.provisional
+        timing_coverage = _timing_coverage(
+            len(activity_histories),
+            usable_execution_count,
+        )
+        run_span, total_effort = _aggregate_durations(
+            all_execution_intervals,
+            len(activity_histories),
+            usable_execution_count,
+        )
+
+        return [
+            RunEnvironmentAggregateResponse(
+                run_id=run.id,
+                run_name=run.name,
+                run_span_seconds=run_span,
+                total_effort_seconds=total_effort,
+                timing_provisional=timing_provisional,
+                timing_coverage=timing_coverage,
+                environments=environments,
+            )
+        ]
+
     def project_runs_by_user(
         self,
         project_id: int,
@@ -444,23 +645,27 @@ class ExecutionAnalyticsService:
             )
         return responses
 
-    def _execution_rows(self, filters, order_by):
+    def _execution_rows(self, filters, order_by, include_environment=False):
+        columns = (
+            Runs,
+            Executions.id,
+            TestCaseVersions.status_set_id,
+            TestCaseVersions.environment_shape_id,
+            Categories,
+            TestSuites,
+            ExecutionRevisions.revision_number,
+            ExecutionRevisions.action,
+            ExecutionRevisions.created_at,
+            ExecutionRevisions.running,
+            ExecutionRevisions.started_at,
+            ExecutionRevisions.completed_at,
+            ExecutionRevisions.status_id,
+            ExecutionRevisions.assigned_to,
+        )
+        if include_environment:
+            columns += (ExecutionRevisions.environment,)
         return (
-            self.db.query(
-                Runs,
-                Executions.id,
-                TestCaseVersions.status_set_id,
-                Categories,
-                TestSuites,
-                ExecutionRevisions.revision_number,
-                ExecutionRevisions.action,
-                ExecutionRevisions.created_at,
-                ExecutionRevisions.running,
-                ExecutionRevisions.started_at,
-                ExecutionRevisions.completed_at,
-                ExecutionRevisions.status_id,
-                ExecutionRevisions.assigned_to,
-            )
+            self.db.query(*columns)
             .outerjoin(Executions, Executions.run_id == Runs.id)
             .outerjoin(
                 TestCaseVersions,
@@ -479,13 +684,17 @@ class ExecutionAnalyticsService:
         )
 
     @staticmethod
-    def _group_execution_histories(rows) -> dict[int, _ExecutionHistory]:
+    def _group_execution_histories(
+        rows,
+        include_environment: bool = False,
+    ) -> dict[int, _ExecutionHistory]:
         histories: dict[int, _ExecutionHistory] = {}
         for row in rows:
             (
                 _,
                 execution_id,
                 status_set_id,
+                environment_shape_id,
                 category,
                 suite,
                 revision_number,
@@ -496,7 +705,9 @@ class ExecutionAnalyticsService:
                 completed_at,
                 status_id,
                 assigned_to,
+                *revision_extra,
             ) = row
+            environment = revision_extra[0] if include_environment else None
             if execution_id is None:
                 continue
             if status_set_id is None or category is None or suite is None:
@@ -508,6 +719,7 @@ class ExecutionAnalyticsService:
                 history = _ExecutionHistory(
                     execution_id=execution_id,
                     status_set_id=status_set_id,
+                    environment_shape_id=environment_shape_id,
                     category=category,
                     suite=suite,
                 )
@@ -523,9 +735,36 @@ class ExecutionAnalyticsService:
                         completed_at=completed_at,
                         status_id=status_id,
                         assigned_to=assigned_to,
+                        environment=environment,
                     )
                 )
         return histories
+
+
+def _status_set_responses(
+    status_sets: dict[int, dict[int | None, _StatusCount]],
+) -> list[ExecutionStatusSetCountResponse]:
+    return [
+        ExecutionStatusSetCountResponse(
+            status_set_id=status_set_id,
+            statuses=[
+                ExecutionStatusCountResponse(
+                    status_id=status_id,
+                    status_name=status_count.name,
+                    execution_count=status_count.execution_count,
+                    background_color=status_count.background_color,
+                )
+                for status_id, status_count in sorted(
+                    status_counts.items(),
+                    key=lambda item: (
+                        item[0] is None,
+                        item[0] if item[0] is not None else 0,
+                    ),
+                )
+            ],
+        )
+        for status_set_id, status_counts in sorted(status_sets.items())
+    ]
 
 
 def _execution_timing(

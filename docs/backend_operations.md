@@ -39,9 +39,19 @@ the named database volume and its contents. It does not remove host-stored
 uploads. Do not use the volume-removal option unless database destruction is
 intended and backups are accounted for.
 
-The root `dev-fast.sh` rebuilds/reuses the backend and frontend images before
-starting those services. `dev-rebuild.sh` performs a no-cache build and
-recreates migration, logger, backend, and frontend services. Both scripts use
+For source-code iteration, run `./dev-live.sh`. It bind-mounts the backend and
+frontend source into development containers; Uvicorn and the React development
+server reload changes without rebuilding application images. The first run
+builds the frontend development image if it is missing. Rebuild images after
+changing Python or JavaScript dependencies (for example, run
+`sudo docker compose -f compose.yaml -f compose.dev.yaml build backend logger migration frontend-dev`).
+Migration-file changes also require rebuilding and rerunning the migration
+service. When stopping or cleaning up this stack, include both Compose files,
+for example: `sudo docker compose -f compose.yaml -f compose.dev.yaml down`.
+
+The root `dev-fast.sh` rebuilds/reuses the regular backend and frontend images
+before starting those services. `dev-rebuild.sh` performs a no-cache build and
+recreates migration, logger, backend, and frontend services. These scripts use
 `sudo docker compose`.
 
 ## Configuration sources

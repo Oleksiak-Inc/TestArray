@@ -10,6 +10,7 @@ from app.backend.schemas.test_execution.analytics import (
     ExecutionAnalyticsQueryRequest,
     ProjectRunUserAggregateResponse,
     RunCategoryAggregateResponse,
+    RunEnvironmentAggregateResponse,
 )
 from app.backend.services.test_execution.analytics import (
     ExecutionAnalyticsService,
@@ -43,6 +44,35 @@ def query_run_category_aggregates(
     _ = catalog_permission_check
     try:
         return ExecutionAnalyticsService(db).run_categories(
+            run_id=run_id,
+            user_id=permission_check.user_id,
+            completed_from=query.completed_from,
+            completed_to=query.completed_to,
+        )
+    except ProjectPermissionDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.post(
+    "/analytics/runs/{run_id}/environments/query",
+    response_model=list[RunEnvironmentAggregateResponse],
+)
+def query_run_environment_aggregates(
+    run_id: int,
+    query: ExecutionAnalyticsQueryRequest = Body(
+        default=ExecutionAnalyticsQueryRequest()
+    ),
+    db: Session = Depends(get_db),
+    permission_check: PlatformAuthorizationResponse = Depends(
+        has_permission(permission=PlatformPermission.TEST_EXECUTION_READ)
+    ),
+    catalog_permission_check: PlatformAuthorizationResponse = Depends(
+        has_permission(permission=PlatformPermission.TEST_CATALOG_READ)
+    ),
+) -> list[RunEnvironmentAggregateResponse]:
+    _ = catalog_permission_check
+    try:
+        return ExecutionAnalyticsService(db).run_environments(
             run_id=run_id,
             user_id=permission_check.user_id,
             completed_from=query.completed_from,

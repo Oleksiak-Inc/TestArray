@@ -8,6 +8,7 @@ import aiofiles
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from sqlalchemy import and_, func, or_
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.orm import Session, aliased, joinedload
 
 from app.backend.library.execution_states import ExecutionState
@@ -24,6 +25,7 @@ from app.backend.schemas.test_execution.runs import (
     ExecutionAttachmentUploadServiceRequest,
     ExecutionAttachmentsQueryServiceRequest,
     ExecutionGetResponse,
+    ExecutionGetManyServiceRequest,
     ExecutionGetServiceRequest,
     ExecutionHistoryAttachmentResponse,
     ExecutionHistoryQueryServiceRequest,
@@ -47,6 +49,7 @@ from app.backend.services.utils.project_permissions import (
 )
 from app.backend.services.test_catalog.visibility_queries import (
     visible_test_case_versions_query,
+    visible_test_suite_filter,
 )
 from app.database.model.identity.users import Users
 from app.database.model.test_execution.attachments import Attachments
@@ -64,6 +67,7 @@ from app.database.model.projects.project_members import ProjectMembers
 from app.database.model.test_execution.runs import Runs
 from app.database.model.test_catalog.statuses import Statuses
 from app.database.model.test_catalog.categories import Categories
+from app.database.model.test_catalog.environment_shapes import EnvironmentShapes
 from app.database.model.test_catalog.test_case_versions import TestCaseVersions
 from app.database.model.test_catalog.test_cases import TestCases
 from app.database.model.test_catalog.test_suites import TestSuites
@@ -311,6 +315,360 @@ class ExecutionService:
                     for reference_type, references in references_by_type.items()
                 ],
             )
+        ]
+
+    def get_many(
+        self,
+        request: ExecutionGetManyServiceRequest,
+    ) -> list[ExecutionGetResponse]:
+        if not request.execution_ids:
+            return []
+
+        accessible_project_ids = self.project_permission_queries.projects_with_permission(
+            user_id=request.user_id,
+            permission=ProjectPermission.TEST_EXECUTION_READ_SCOPED,
+        )
+        selected_status_set_ids = (
+            self.db.query(TestCaseVersions.status_set_id)
+            .join(
+                Executions,
+                Executions.test_case_version_id == TestCaseVersions.id,
+            )
+            .filter(Executions.id.in_(request.execution_ids))
+            .distinct()
+        )
+        status_aggregates = (
+            self.db.query(
+                Statuses.status_set_id.label("status_set_id"),
+                func.jsonb_agg(
+                    aggregate_order_by(
+                        func.jsonb_build_object(
+                            "id",
+                            Statuses.id,
+                            "name",
+                            Statuses.name,
+                            "description",
+                            Statuses.description,
+                            "background_color",
+                            Statuses.background_color,
+                            "detail_color",
+                            Statuses.detail_color,
+                        ),
+                        Statuses.id,
+                    )
+                ).label("statuses"),
+            )
+            .filter(Statuses.status_set_id.in_(selected_status_set_ids))
+            .group_by(Statuses.status_set_id)
+            .subquery()
+        )
+        attachment_aggregates = (
+            self.db.query(
+                Attachments.execution_id.label("execution_id"),
+                func.jsonb_agg(
+                    aggregate_order_by(
+                        func.jsonb_build_object(
+                            "id",
+                            Attachments.id,
+                            "name",
+                            Attachments.name,
+                        ),
+                        Attachments.id,
+                    )
+                ).label("attachments"),
+            )
+            .filter(Attachments.execution_id.in_(request.execution_ids))
+            .group_by(Attachments.execution_id)
+            .subquery()
+        )
+
+        source_execution = aliased(Executions)
+        related_execution = aliased(Executions)
+        source_run = aliased(Runs)
+        related_run = aliased(Runs)
+        reference_scope = (
+            source_run.project_id.in_(accessible_project_ids),
+            related_run.project_id.in_(accessible_project_ids),
+        )
+        source_references = (
+            self.db.query(
+                ExecutionRelationships.execution_id.label("execution_id"),
+                ExecutionRelationships.relation_type_id.label(
+                    "relation_type_id"
+                ),
+                ExecutionRelationships.execution_id.label("source_id"),
+                ExecutionRelationships.related_execution_id.label("related_id"),
+            )
+            .join(
+                source_execution,
+                source_execution.id == ExecutionRelationships.execution_id,
+            )
+            .join(
+                related_execution,
+                related_execution.id
+                == ExecutionRelationships.related_execution_id,
+            )
+            .join(source_run, source_run.id == source_execution.run_id)
+            .join(related_run, related_run.id == related_execution.run_id)
+            .filter(
+                ExecutionRelationships.execution_id.in_(request.execution_ids),
+                *reference_scope,
+            )
+        )
+        target_references = (
+            self.db.query(
+                ExecutionRelationships.related_execution_id.label(
+                    "execution_id"
+                ),
+                ExecutionRelationships.relation_type_id.label(
+                    "relation_type_id"
+                ),
+                ExecutionRelationships.execution_id.label("source_id"),
+                ExecutionRelationships.related_execution_id.label("related_id"),
+            )
+            .join(
+                source_execution,
+                source_execution.id == ExecutionRelationships.execution_id,
+            )
+            .join(
+                related_execution,
+                related_execution.id
+                == ExecutionRelationships.related_execution_id,
+            )
+            .join(source_run, source_run.id == source_execution.run_id)
+            .join(related_run, related_run.id == related_execution.run_id)
+            .filter(
+                ExecutionRelationships.related_execution_id.in_(
+                    request.execution_ids
+                ),
+                ExecutionRelationships.execution_id
+                != ExecutionRelationships.related_execution_id,
+                *reference_scope,
+            )
+        )
+        reference_rows = source_references.union_all(target_references).subquery()
+        references_by_type = (
+            self.db.query(
+                reference_rows.c.execution_id,
+                ExecutionRelationshipTypes.name.label("reference_type"),
+                func.jsonb_agg(
+                    aggregate_order_by(
+                        func.jsonb_build_object(
+                            "execution_id",
+                            reference_rows.c.source_id,
+                            "related_execution_id",
+                            reference_rows.c.related_id,
+                        ),
+                        reference_rows.c.source_id,
+                        reference_rows.c.related_id,
+                    )
+                ).label("references"),
+            )
+            .join(
+                ExecutionRelationshipTypes,
+                ExecutionRelationshipTypes.id
+                == reference_rows.c.relation_type_id,
+            )
+            .group_by(
+                reference_rows.c.execution_id,
+                ExecutionRelationshipTypes.name,
+            )
+            .subquery()
+        )
+        reference_aggregates = (
+            self.db.query(
+                references_by_type.c.execution_id,
+                func.jsonb_agg(
+                    aggregate_order_by(
+                        func.jsonb_build_object(
+                            "reference_type",
+                            references_by_type.c.reference_type,
+                            "references",
+                            references_by_type.c.references,
+                        ),
+                        references_by_type.c.reference_type,
+                    )
+                ).label("references"),
+            )
+            .group_by(references_by_type.c.execution_id)
+            .subquery()
+        )
+
+        creator = aliased(Users)
+        starter = aliased(Users)
+        assignee = aliased(Users)
+        revision_creator = aliased(Users)
+        latest_revision_number = (
+            self.db.query(func.max(ExecutionRevisions.revision_number))
+            .filter(ExecutionRevisions.execution_id == Executions.id)
+            .correlate(Executions)
+            .scalar_subquery()
+        )
+        version_is_visible = and_(
+            TestSuites.active.is_(True),
+            visible_test_suite_filter(
+                self.project_permission_queries,
+                request.user_id,
+            ),
+        )
+        execution_rows = (
+            self.db.query(
+                Executions,
+                TestCaseVersions,
+                TestSuites.name,
+                creator.email,
+                ExecutionRevisions,
+                revision_creator.email,
+                starter.email,
+                assignee.email,
+                Categories.id,
+                Categories.name,
+                EnvironmentShapes.environment_shape,
+                version_is_visible,
+                status_aggregates.c.statuses,
+                attachment_aggregates.c.attachments,
+                reference_aggregates.c.references,
+            )
+            .join(Runs, Runs.id == Executions.run_id)
+            .join(
+                TestCaseVersions,
+                TestCaseVersions.id == Executions.test_case_version_id,
+            )
+            .join(TestCases, TestCases.id == TestCaseVersions.test_case_id)
+            .join(Categories, Categories.id == TestCases.category_id)
+            .join(TestSuites, TestSuites.id == Categories.test_suite_id)
+            .outerjoin(
+                EnvironmentShapes,
+                EnvironmentShapes.id == TestCaseVersions.environment_shape_id,
+            )
+            .join(creator, creator.id == Executions.created_by)
+            .join(
+                ExecutionRevisions,
+                and_(
+                    ExecutionRevisions.execution_id == Executions.id,
+                    ExecutionRevisions.revision_number
+                    == latest_revision_number,
+                ),
+            )
+            .join(
+                revision_creator,
+                revision_creator.id == ExecutionRevisions.created_by,
+            )
+            .outerjoin(starter, starter.id == ExecutionRevisions.started_by)
+            .outerjoin(assignee, assignee.id == ExecutionRevisions.assigned_to)
+            .outerjoin(
+                status_aggregates,
+                status_aggregates.c.status_set_id
+                == TestCaseVersions.status_set_id,
+            )
+            .outerjoin(
+                attachment_aggregates,
+                attachment_aggregates.c.execution_id == Executions.id,
+            )
+            .outerjoin(
+                reference_aggregates,
+                reference_aggregates.c.execution_id == Executions.id,
+            )
+            .filter(
+                Executions.id.in_(request.execution_ids),
+                Runs.project_id.in_(accessible_project_ids),
+            )
+            .all()
+        )
+        if {row[0].id for row in execution_rows} != set(request.execution_ids):
+            return []
+
+        responses_by_id = {}
+        for row in execution_rows:
+            (
+                execution,
+                version,
+                test_suite_name,
+                created_by_email,
+                revision,
+                revision_created_by_email,
+                started_by_email,
+                assigned_to_email,
+                category_id,
+                category_name,
+                environment_shape,
+                is_version_visible,
+                statuses_data,
+                attachments_data,
+                references_data,
+            ) = row
+            test_case_version = None
+            if is_version_visible:
+                statuses = [
+                    StatusResponse(**status)
+                    for status in (statuses_data or [])
+                ]
+                test_case_version = RunTestCaseVersionResponse(
+                    id=version.id,
+                    test_case_id=version.test_case_id,
+                    created_by=version.created_by,
+                    category_id=category_id,
+                    category_name=category_name,
+                    test_suite_name=test_suite_name,
+                    status_set_id=version.status_set_id,
+                    environment_shape_id=version.environment_shape_id,
+                    environment_shape=environment_shape,
+                    release_ready=version.release_ready,
+                    parent_version_id=version.parent_version_id,
+                    copied_from_version_id=version.copied_from_version_id,
+                    name=version.name,
+                    description=version.description,
+                    steps=version.steps,
+                    expected_result=version.expected_result,
+                    created_at=version.created_at,
+                    statuses=statuses,
+                )
+            responses_by_id[execution.id] = ExecutionGetResponse(
+                id=execution.id,
+                run_id=execution.run_id,
+                test_case_version_id=execution.test_case_version_id,
+                test_suite_name=test_suite_name,
+                environment=revision.environment,
+                created_by=execution.created_by,
+                created_by_email=created_by_email,
+                started_by=revision.started_by,
+                started_by_email=started_by_email,
+                assigned_to=revision.assigned_to,
+                assigned_to_email=assigned_to_email,
+                status_id=revision.status_id,
+                valid=revision.valid,
+                actual_result=revision.actual_result,
+                started_at=revision.started_at,
+                completed_at=revision.completed_at,
+                completed_by=revision.completed_by,
+                running=revision.running,
+                state=revision.state,
+                revision_number=revision.revision_number,
+                revision_created_by=revision.created_by,
+                revision_created_by_email=revision_created_by_email,
+                revision_created_at=revision.created_at,
+                test_case_version=test_case_version,
+                attachment_ids=[
+                    attachment["id"] for attachment in (attachments_data or [])
+                ],
+                attachments=[
+                    ExecutionAttachmentResponse(**attachment)
+                    for attachment in (attachments_data or [])
+                ],
+                references=[
+                    ExecutionReferenceGroup(
+                        reference_type=reference["reference_type"],
+                        references=[
+                            ExecutionReference(**item)
+                            for item in reference["references"]
+                        ],
+                    )
+                    for reference in (references_data or [])
+                ],
+            )
+        return [
+            responses_by_id[execution_id]
+            for execution_id in request.execution_ids
         ]
 
     async def attach(

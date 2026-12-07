@@ -45,6 +45,7 @@ and the active-time semantics described below.
 | Method and path | Purpose |
 |---|---|
 | `POST /analytics/runs/{run_id}/categories/query` | Aggregate executions in one readable run by catalog category. |
+| `POST /analytics/runs/{run_id}/environments/query` | Aggregate executions in one readable run by environment shape and values. |
 | `POST /analytics/projects/{project_id}/runs/users/query` | Aggregate executions in one readable project by run, then by assignee. |
 
 These are narrow aggregate endpoints rather than a general query language.
@@ -57,6 +58,18 @@ only filters. The frontend defaults to no bounds, which means all time.
 represented by at least one execution in the run. Group by category ID, not
 category name: names are unique only within a suite. Include suite ID/name in
 the row to make the category understandable in the UI.
+
+## Single-run environment aggregation
+
+`POST /analytics/runs/{run_id}/environments/query` returns one row per distinct
+environment configuration represented by executions in the run. Group by both
+environment-shape ID and canonicalized environment values, so configurations
+from different shapes are never combined. Each row includes all and completed
+execution counts, plus current status counts nested under their status-set IDs.
+The done count is based on the execution's completion timestamp, not on a
+user-defined status label; the frontend can calculate the done percentage from
+the done and all execution counts. An unset environment is represented as a
+`null` environment and remains separate for each applicable environment shape.
 
 Suggested response (list-wrapped aggregate):
 

@@ -1,0 +1,44 @@
+services:
+  backend:
+    volumes:
+      - ./app:/workspace/app
+    command:
+      - uvicorn
+      - app.run:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --reload
+      - --reload-dir
+      - /workspace/app
+
+  logger:
+    volumes:
+      - ./app:/workspace/app
+    command:
+      - uvicorn
+      - app.logger_service:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+      - --reload
+      - --reload-dir
+      - /workspace/app
+
+  frontend-dev:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile.dev
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      HOST: 0.0.0.0
+      BROWSER: "none"
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend/src:/frontend/src
+      - ./frontend/public:/frontend/public

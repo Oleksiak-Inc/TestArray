@@ -1,3 +1,8 @@
+import csv
+import io
+import json
+from datetime import datetime
+
 from fastapi import (
     APIRouter,
     Depends,
@@ -6,7 +11,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 
 from app.backend.api.v1.identity.platform_authorization import has_permission
@@ -25,8 +30,10 @@ from app.backend.schemas.test_execution.runs import (
     ExecutionAttachmentsQueryServiceRequest,
     ExecutionCompleteResponse,
     ExecutionCompleteServiceRequest,
+    ExecutionCSVExportRequest,
     ExecutionGetRequest,
     ExecutionGetResponse,
+    ExecutionGetManyServiceRequest,
     ExecutionGetServiceRequest,
     ExecutionHistoryQueryRequest,
     ExecutionHistoryQueryServiceRequest,
@@ -56,6 +63,7 @@ from app.backend.schemas.test_execution.runs import (
     RunQueryServiceRequest,
     RunResponse,
     RunStartServiceRequest,
+    RunTestCaseVersionResponse,
 )
 from app.backend.services.test_execution.executions import (
     AttachmentTooLargeError,
@@ -87,6 +95,104 @@ def get_execution(
             **request.model_dump(),
             user_id=permission_check.user_id,
         )
+    )
+
+
+@router.post(
+    "/executions/export/csv",
+    response_class=Response,
+    responses={
+        200: {
+            "content": {
+                "text/csv": {
+                    "schema": {"type": "string"},
+                }
+            }
+        }
+    },
+)
+def export_executions_csv(
+    request: ExecutionCSVExportRequest,
+    db: Session = Depends(get_db),
+    permission_check: PlatformAuthorizationResponse = Depends(
+        has_permission(permission=PlatformPermission.TEST_EXECUTION_READ)
+    ),
+) -> Response:
+    executions = ExecutionService(db).get_many(
+        ExecutionGetManyServiceRequest(
+            execution_ids=request.execution_ids,
+            user_id=permission_check.user_id,
+        )
+    )
+    if len(executions) != len(request.execution_ids):
+        raise HTTPException(
+            status_code=404,
+            detail="One or more executions do not exist or are not accessible.",
+        )
+
+    execution_fieldnames = [
+        fieldname
+        for fieldname in ExecutionGetResponse.model_fields
+        if fieldname != "test_case_version"
+    ]
+    excluded_test_case_fields = {
+        "created_by",
+        "status_set_id",
+        "environment_shape",
+        "release_ready",
+        "parent_version_id",
+        "copied_from_version_id",
+        "created_at",
+        "statuses",
+    }
+    test_case_fieldnames = [
+        "test_case_id",
+        *[
+            f"test_case_{fieldname}"
+            for fieldname in RunTestCaseVersionResponse.model_fields
+            if fieldname not in {"id", "test_case_id"}
+            and fieldname not in excluded_test_case_fields
+        ],
+    ]
+    fieldnames = [*execution_fieldnames, *test_case_fieldnames]
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=fieldnames)
+    writer.writeheader()
+    for execution in executions:
+        row = execution.model_dump(mode="json")
+        test_case = row.pop("test_case_version") or {}
+        csv_row = {
+            fieldname: (
+                json.dumps(row[fieldname], ensure_ascii=False)
+                if isinstance(row[fieldname], (dict, list))
+                else row[fieldname]
+            )
+            for fieldname in execution_fieldnames
+        }
+        csv_row["test_case_id"] = test_case.get("test_case_id")
+        for fieldname in RunTestCaseVersionResponse.model_fields:
+            if (
+                fieldname in {"id", "test_case_id"}
+                or fieldname in excluded_test_case_fields
+            ):
+                continue
+            value = test_case.get(fieldname)
+            csv_row[f"test_case_{fieldname}"] = (
+                json.dumps(value, ensure_ascii=False)
+                if isinstance(value, (dict, list))
+                else value
+            )
+        writer.writerow(csv_row)
+
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": (
+                'attachment; filename="executions-'
+                f'{datetime.now().strftime("%y%m%d%H%M%S")}.csv"'
+            )
+        },
     )
 
 

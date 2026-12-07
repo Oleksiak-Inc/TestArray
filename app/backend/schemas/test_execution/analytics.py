@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -50,6 +50,14 @@ class CategoryExecutionAggregateResponse(BaseModel):
     status_sets: list[ExecutionStatusSetCountResponse]
 
 
+class EnvironmentExecutionAggregateResponse(BaseModel):
+    environment_shape_id: int | None
+    environment: dict[str, Any] | None
+    done_execution_count: int
+    all_execution_count: int
+    status_sets: list[ExecutionStatusSetCountResponse]
+
+
 class RunCategoryAggregateResponse(BaseModel):
     run_id: int
     run_name: str
@@ -58,6 +66,16 @@ class RunCategoryAggregateResponse(BaseModel):
     timing_provisional: bool
     timing_coverage: ExecutionTimingCoverageResponse
     categories: list[CategoryExecutionAggregateResponse]
+
+
+class RunEnvironmentAggregateResponse(BaseModel):
+    run_id: int
+    run_name: str
+    run_span_seconds: float | None
+    total_effort_seconds: float | None
+    timing_provisional: bool
+    timing_coverage: ExecutionTimingCoverageResponse
+    environments: list[EnvironmentExecutionAggregateResponse]
 
 
 class UserRunExecutionAggregateResponse(BaseModel):
