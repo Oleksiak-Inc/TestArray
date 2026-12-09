@@ -103,20 +103,24 @@ project-owned suites and descendants. See
 
 | Method and path | Access | Purpose |
 |---|---|---|
-| `POST /runs/query` | `TEST_EXECUTION_READ` | Query runs visible to the caller. |
+| `POST /runs/query` | `TEST_EXECUTION_READ` | Query visible run summaries without execution details. |
+| `POST /runs/with-executions/query` | `TEST_EXECUTION_READ` | Query accessible runs with latest execution state and linked test-case-version content; project-scoped execution-read permission applies, catalog-read permission is not additionally required for linked content. |
+| `POST /runs/{run_id}/execution-filters/query` | `TEST_EXECUTION_READ` | Return whole-run filter options and progress counts, with linked execution data authorized by project-scoped execution-read permission. |
+| `POST /runs/{run_id}/executions/query` | `TEST_EXECUTION_READ` | Return compact execution rows for a server-filtered, complete-environment-group window; cursors are bound to run and filters. `execution_state` supports `done`, `all`, `not_done`, caller-relative `ready`, and `running`. |
+| `POST /runs/{run_id}/executions/refresh` | `TEST_EXECUTION_READ` | Revalidate visibility for the submitted execution IDs and return compact rows only when revisions changed. |
 | `POST /runs` | `TEST_EXECUTION_SETUP_WRITE` and `TEST_CATALOG_READ` | Create a run with selected versions/environments atomically. |
 | `POST /runs/populate` | `TEST_EXECUTION_SETUP_WRITE` and `TEST_CATALOG_READ` | Add executions to an open run atomically. |
-| `POST /runs/{run_id}/start` | `TEST_EXECUTION_SETUP_WRITE` | Start a run. |
+| `POST /runs/{run_id}/start` | `TEST_EXECUTION_SETUP_WRITE` | Start a run and return its summary. |
 | `POST /runs/{run_id}/done` | `TEST_EXECUTION_SETUP_WRITE` | Close a run; incomplete executions remain incomplete but locked, and running executions are stopped. |
-| `POST /executions/get` | `TEST_EXECUTION_READ` | Retrieve execution state by query. |
-| `POST /executions/export/csv` | `TEST_EXECUTION_READ` | Export selected accessible executions as a downloadable CSV file. |
+| `POST /executions/get` | `TEST_EXECUTION_READ` | Retrieve full wizard execution state and its linked test-case-version content; project-scoped execution-read permission applies, catalog-read permission is not additionally required for linked content. |
+| `POST /executions/export/csv` | `TEST_EXECUTION_READ` | Export selected accessible executions when given `execution_ids`, or every accessible execution in a run when given `run_id`. Exactly one target is required. |
 | `POST /executions/{execution_id}/start` | `TEST_EXECUTION_WRITE` | Start an assigned execution in an open, started run. |
-| `POST /executions/{execution_id}/pause` | `TEST_EXECUTION_WRITE` | Stop active-time accumulation and record a descriptive state in a revision. |
-| `POST /executions/{execution_id}/resume` | `TEST_EXECUTION_WRITE` | Resume active-time accumulation and record a descriptive state in a revision. |
+| `POST /executions/{execution_id}/pause` | `TEST_EXECUTION_WRITE` | Stop active-time accumulation and record the backend-assigned `Paused` state in a revision. |
+| `POST /executions/{execution_id}/resume` | `TEST_EXECUTION_WRITE` | Resume active-time accumulation and record the backend-assigned `In progress` state in a revision. |
 | `POST /executions/{execution_id}/complete` | `TEST_EXECUTION_WRITE` | Explicitly complete an eligible execution. |
 | `POST /executions/history/query` | `TEST_EXECUTION_READ` | Query revision history and attachment presence. |
 | `POST /executions/update` | `TEST_EXECUTION_WRITE` | Patch execution work and environment. |
-| `POST /executions/assign` | `TEST_EXECUTION_WRITE` | Assign one or more eligible executions. |
+| `POST /executions/assign` | `TEST_EXECUTION_WRITE` | Assign one or more eligible executions before start or while paused; running executions cannot be reassigned. |
 | `POST /executions/invalidate` | `TEST_EXECUTION_WRITE` | Invalidate an execution and create its replacement. |
 | `POST /executions/{execution_id}/attachments` | `TEST_EXECUTION_WRITE` | Upload an attachment; returns `201` and a list payload. |
 | `POST /executions/attachments/query` | `TEST_EXECUTION_READ` | Query attachment metadata. |

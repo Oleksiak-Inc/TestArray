@@ -316,9 +316,14 @@ a response-level enrichment while retaining IDs as the stable linkage.
   project-scoped permissions.
 - History authorization is based on the parent execution's run/project, not
   on whether the caller can currently see the linked test-case version.
-- Preserve the existing rule that execution state may be visible even when
-  linked test-case content is not; omit catalog content unless independently
-  authorized.
+- The historical proposal below to omit linked test-case content unless the
+  caller has independent catalog authorization was not adopted. The current
+  policy is that `TEST_EXECUTION_READ` plus
+  `TEST_EXECUTION_READ_SCOPED` grants the complete linked version content
+  needed to understand an accessible execution; it does not grant access to
+  unrelated catalog queries or records. See the current
+  [test execution architecture](./architecture_test_execution.md) and
+  [test catalog architecture](./architecture_test_catalog.md).
 
 ## Frontend scope: intentionally small
 

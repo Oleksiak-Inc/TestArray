@@ -54,15 +54,23 @@ boundary:
   suites or cases.
 - Inactive suites are omitted from normal suite/category/case/version
   queries. Their records remain for historical references. Execution
-  visibility follows run permissions; case/version content is included only
-  when the reader independently has catalog visibility.
+  visibility and the associated test-case-version snapshot follow execution
+  permissions instead: a caller with `TEST_EXECUTION_READ` and the
+  appropriate project-scoped execution-read permission can read the complete
+  test-case content attached to an accessible execution without also having
+  `TEST_CATALOG_READ` or `TEST_CATALOG_READ_SCOPED`. This is intentional:
+  the version content is necessary to understand and perform that execution,
+  while the caller still cannot browse the wider catalog without catalog
+  permissions.
 
 `ProjectPermissionQueries` provides project-scoped permission queries and
 checks. The catalog's `visibility_queries.py` module builds visible-suite,
-visible-category, visible-case, and visible-version queries using that
-collaborator, so catalog reads and execution operations apply the same
-ownership rule. Mutations independently recheck visibility and write scope; a
-prior query result is not authorization for a later operation.
+visible-category, visible-case, and visible-version queries for catalog
+operations. Execution reads use the run's project-scoped execution-read
+permission and may include the exact linked version snapshot independently
+of catalog browsing permissions. Mutations independently recheck their
+required visibility and write scope; a prior query result is not
+authorization for a later operation.
 
 ## Catalog workflows
 

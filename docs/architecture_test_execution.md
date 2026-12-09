@@ -1,9 +1,10 @@
 # Test execution architecture
 
 This document describes the implemented test-execution workflow and its
-authorization rules. Test execution is project-scoped through the parent run;
-the catalog content linked to an execution remains independently subject to
-catalog visibility.
+authorization rules. Test execution is project-scoped through the parent run.
+An authorized execution read includes the exact linked test-case-version
+content needed to understand and perform that execution; it does not grant
+permission to browse the wider test catalog.
 
 ## Domain model
 
@@ -55,11 +56,11 @@ instead.
 `running` is the only field used for time accumulation: true means that the
 active interval continues from the revision timestamp; false means it is
 stopped. It is false before start, after a pause, after completion, after
-invalidation, and when run closure stops an execution. `state` is a free-form
-descriptive string, not a lifecycle enum or timing input. The backend provides
-default labels, while pause/resume requests can supply a non-empty label up to
-255 characters. Each revision records the resulting values; earlier revisions
-describe their historical state, not the current state.
+invalidation, and when run closure stops an execution. `state` is a descriptive
+string, not a timing input. The backend assigns transition labels such as
+`"Paused"` and `"In progress"`; pause/resume requests do not accept state
+values. Each revision records the resulting values; earlier revisions describe
+their historical state, not the current state.
 
 The following changes create a revision:
 
@@ -135,16 +136,17 @@ does not grant project access.
 
 | Operation | Platform permission | Project permission |
 |---|---|---|
-| Read runs, executions, and revision history | `TEST_EXECUTION_READ` | `TEST_EXECUTION_READ_SCOPED` |
+| Read runs, executions, revision history, and linked test-case-version content for those executions | `TEST_EXECUTION_READ` | `TEST_EXECUTION_READ_SCOPED` |
 | Create/populate runs | `TEST_EXECUTION_SETUP_WRITE` and `TEST_CATALOG_READ` | `TEST_EXECUTION_SETUP_WRITE_SCOPED`; plus `TEST_CATALOG_READ_SCOPED` for project-owned suites containing submitted versions |
 | Start/close a run | `TEST_EXECUTION_SETUP_WRITE` | `TEST_EXECUTION_SETUP_WRITE_SCOPED` |
 | Assign, start, update, complete, or invalidate an execution | `TEST_EXECUTION_WRITE` | `TEST_EXECUTION_WRITE_SCOPED` |
 | Upload or query attachment metadata | `TEST_EXECUTION_WRITE` | `TEST_EXECUTION_WRITE_SCOPED` |
 | Download an attachment | `TEST_EXECUTION_READ` | `TEST_EXECUTION_READ_SCOPED` |
 
-History authorization is based on the parent run's project, like execution
-reads. It does not expose linked catalog content to a caller who cannot
-independently read that content.
+History and execution authorization is based on the parent run's project.
+The linked test-case-version snapshot is part of the execution representation
+and does not require independent catalog-read permission. This does not grant
+access to catalog query endpoints or unrelated catalog records.
 
 ## Workflow and validation
 
@@ -164,9 +166,13 @@ closure. Repeated version/environment pairs create distinct executions.
 
 ### Assignment, start, and work
 
-Assignment is allowed before execution start while the run is open. An
-assignee must be a member of the run's project. A changed assignment creates
-a revision; assigning the same user again does not.
+Assignment is allowed before execution start while the run is open, or while a
+started execution is paused in an open, started run. It is not allowed while
+the execution is running. An assignee must be a member of the run's project.
+A changed assignment creates a revision; assigning the same user again does
+not. A paused execution must be assigned to the caller before it can be
+resumed. See the [execution assignee handoff refactor](./refactor_execution_assignee_handoff.md)
+for the rationale and implementation record.
 
 A run must be started before an execution can be started. The execution must
 be valid, not already started, and assigned to the caller. Starting records
@@ -174,12 +180,11 @@ the timestamp and caller in a revision, with `running=true` and state
 `"In progress"`.
 
 Pausing requires a valid, started, running execution in an open, started run.
-It creates a `paused` revision with `running=false` and the supplied
-descriptive state. Resuming requires a valid, started, stopped execution in
-an open, started run; it creates a `resumed` revision with `running=true` and
-the supplied state. Repeated pause/resume requests that do not change the
-running state are rejected. The backend does not impose a shared state
-vocabulary; the `running` boolean alone controls active-time accumulation.
+It creates a `paused` revision with `running=false` and state `"Paused"`.
+Resuming requires a valid, started, stopped execution in an open, started run;
+it creates a `resumed` revision with `running=true` and state `"In progress"`.
+Repeated pause/resume requests that do not change the running state are
+rejected. The `running` boolean alone controls active-time accumulation.
 
 Execution work updates and attachment uploads require an open, started run and
 a valid, started, running execution. Completion may occur while stopped; its
@@ -225,7 +230,16 @@ metadata, and completion fields have been added.
 
 Existing routes:
 
-- `POST /runs/query`
+- `POST /runs/query` returns visible run summaries without executions.
+- `POST /runs/with-executions/query` returns visible runs with latest
+  execution state and linked test-case-version details; it remains available
+  for compatibility.
+- `POST /runs/{run_id}/execution-filters/query` returns whole-run filter
+  options and progress counts for the execution page.
+- `POST /runs/{run_id}/executions/query` returns compact, server-filtered
+  execution rows in complete environment-group windows.
+- `POST /runs/{run_id}/executions/refresh` rechecks access for the submitted
+  execution IDs and returns only changed compact rows.
 - `POST /runs`
 - `POST /runs/populate`
 - `POST /runs/{run_id}/start`
@@ -245,9 +259,9 @@ New routes:
   completion and returns the completed state in the existing list-wrapped
   response style.
 - `POST /executions/{execution_id}/pause` and
-  `POST /executions/{execution_id}/resume` accept a `state` string and record
-  the transition and resulting state in a revision. The string is trimmed,
-  must not be empty, and is limited to 255 characters.
+  `POST /executions/{execution_id}/resume` accept an empty JSON object and
+  record the transition and backend-assigned state (`"Paused"` or
+  `"In progress"`) in a revision.
 - `POST /executions/history/query` accepts one or more execution IDs and
   returns chronological revisions with snapshot fields, actor/time/action,
   and attachment IDs/metadata derived at each revision sequence. It uses
@@ -255,6 +269,12 @@ New routes:
 
 The frontend does not send revision numbers or snapshots. The backend decides
 whether a write changes state and creates a revision as needed.
+
+The execution page uses the run summary, filter-options, and compact-window
+routes rather than loading all execution details into the browser. It applies
+filters server-side, keeps only the active row window, and periodically
+revalidates that window. The full wizard representation is still loaded on
+demand with `POST /executions/get`.
 
 The migration backfills running/state values for existing revision snapshots
 from their start/completion/validity fields. Existing history has no

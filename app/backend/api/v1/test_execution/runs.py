@@ -20,6 +20,15 @@ from app.backend.schemas.identity.platform_authorization import (
     PlatformAuthorizationResponse,
 )
 from app.backend.schemas.test_execution.runs import (
+    ExecutionFilterOptionsRequest,
+    ExecutionFilterOptionsResponse,
+    ExecutionFilterOptionsServiceRequest,
+    ExecutionPageRequest,
+    ExecutionPageResponse,
+    ExecutionPageServiceRequest,
+    ExecutionRefreshRequest,
+    ExecutionRefreshResponse,
+    ExecutionRefreshServiceRequest,
     ExecutionAssignmentRequest,
     ExecutionAssignmentResponse,
     ExecutionAssignmentServiceRequest,
@@ -64,6 +73,9 @@ from app.backend.schemas.test_execution.runs import (
     RunResponse,
     RunStartServiceRequest,
     RunTestCaseVersionResponse,
+    RunWithExecutionsQueryRequest,
+    RunWithExecutionsQueryServiceRequest,
+    RunWithExecutionsResponse,
 )
 from app.backend.services.test_execution.executions import (
     AttachmentTooLargeError,
@@ -118,13 +130,29 @@ def export_executions_csv(
         has_permission(permission=PlatformPermission.TEST_EXECUTION_READ)
     ),
 ) -> Response:
-    executions = ExecutionService(db).get_many(
-        ExecutionGetManyServiceRequest(
-            execution_ids=request.execution_ids,
-            user_id=permission_check.user_id,
+    execution_ids = request.execution_ids
+    if request.run_id is not None:
+        try:
+            execution_ids = RunService(db).execution_ids_for_export(
+                request.run_id,
+                permission_check.user_id,
+            )
+        except ProjectPermissionDenied as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if execution_ids is None:
+        raise HTTPException(status_code=400, detail="No export target was provided.")
+    execution_service = ExecutionService(db)
+    executions = []
+    for offset in range(0, len(execution_ids), 500):
+        executions.extend(
+            execution_service.get_many(
+                ExecutionGetManyServiceRequest(
+                    execution_ids=execution_ids[offset : offset + 500],
+                    user_id=permission_check.user_id,
+                )
+            )
         )
-    )
-    if len(executions) != len(request.execution_ids):
+    if len(executions) != len(execution_ids):
         raise HTTPException(
             status_code=404,
             detail="One or more executions do not exist or are not accessible.",
@@ -238,7 +266,6 @@ def pause_execution(
             ExecutionPauseServiceRequest(
                 execution_id=execution_id,
                 user_id=permission_check.user_id,
-                state=request.state,
             )
         )
     except ProjectPermissionDenied as exc:
@@ -265,7 +292,6 @@ def resume_execution(
             ExecutionResumeServiceRequest(
                 execution_id=execution_id,
                 user_id=permission_check.user_id,
-                state=request.state,
             )
         )
     except ProjectPermissionDenied as exc:
@@ -498,6 +524,102 @@ def query_runs(
             user_id=permission_check.user_id,
         )
     )
+
+
+@router.post(
+    "/runs/with-executions/query",
+    response_model=list[RunWithExecutionsResponse],
+)
+def query_runs_with_executions(
+    request: RunWithExecutionsQueryRequest,
+    db: Session = Depends(get_db),
+    permission_check: PlatformAuthorizationResponse = Depends(
+        has_permission(permission=PlatformPermission.TEST_EXECUTION_READ)
+    ),
+) -> list[RunWithExecutionsResponse]:
+    return RunService(db).query_with_executions(
+        RunWithExecutionsQueryServiceRequest(
+            **request.model_dump(),
+            user_id=permission_check.user_id,
+        )
+    )
+
+
+@router.post(
+    "/runs/{run_id}/execution-filters/query",
+    response_model=list[ExecutionFilterOptionsResponse],
+)
+def query_execution_filter_options(
+    run_id: int,
+    request: ExecutionFilterOptionsRequest,
+    db: Session = Depends(get_db),
+    permission_check: PlatformAuthorizationResponse = Depends(
+        has_permission(permission=PlatformPermission.TEST_EXECUTION_READ)
+    ),
+) -> list[ExecutionFilterOptionsResponse]:
+    try:
+        response = RunService(db).execution_filter_options(
+            ExecutionFilterOptionsServiceRequest(
+                **request.model_dump(),
+                run_id=run_id,
+                user_id=permission_check.user_id,
+            )
+        )
+    except ProjectPermissionDenied as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return [response]
+
+
+@router.post(
+    "/runs/{run_id}/executions/query",
+    response_model=list[ExecutionPageResponse],
+)
+def query_execution_page(
+    run_id: int,
+    request: ExecutionPageRequest,
+    db: Session = Depends(get_db),
+    permission_check: PlatformAuthorizationResponse = Depends(
+        has_permission(permission=PlatformPermission.TEST_EXECUTION_READ)
+    ),
+) -> list[ExecutionPageResponse]:
+    try:
+        response = RunService(db).query_execution_page(
+            ExecutionPageServiceRequest(
+                **request.model_dump(),
+                run_id=run_id,
+                user_id=permission_check.user_id,
+            )
+        )
+    except ProjectPermissionDenied as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return [response]
+
+
+@router.post(
+    "/runs/{run_id}/executions/refresh",
+    response_model=list[ExecutionRefreshResponse],
+)
+def refresh_execution_page(
+    run_id: int,
+    request: ExecutionRefreshRequest,
+    db: Session = Depends(get_db),
+    permission_check: PlatformAuthorizationResponse = Depends(
+        has_permission(permission=PlatformPermission.TEST_EXECUTION_READ)
+    ),
+) -> list[ExecutionRefreshResponse]:
+    try:
+        response = RunService(db).refresh_execution_rows(
+            ExecutionRefreshServiceRequest(
+                **request.model_dump(),
+                run_id=run_id,
+                user_id=permission_check.user_id,
+            )
+        )
+    except ProjectPermissionDenied as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return [response]
 
 
 @router.post("/runs", response_model=list[RunCreateResponse])

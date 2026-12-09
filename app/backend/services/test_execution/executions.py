@@ -155,11 +155,7 @@ class ExecutionService:
             assigned_to_email,
         ) = execution_row
         visible_version = (
-            visible_test_case_versions_query(
-                self.db,
-                self.project_permission_queries,
-                request.user_id,
-            )
+            self.db.query(TestCaseVersions)
             .filter(TestCaseVersions.id == version.id)
             .options(
                 joinedload(TestCaseVersions.environment_shape),
@@ -909,10 +905,17 @@ class ExecutionService:
                 raise ValueError(
                     "A completed execution cannot change assignment."
                 )
-            if revision.started_at is not None:
-                raise ValueError("Assignment cannot change after execution start.")
             if revision.valid is False:
                 raise ValueError("An invalid execution cannot be assigned.")
+            if revision.started_at is not None:
+                if run.started_at is None:
+                    raise ValueError(
+                        "Run must be started before changing assignment on a started execution."
+                    )
+                if revision.running:
+                    raise ValueError(
+                        "Pause the execution before changing its assignment."
+                    )
 
         if request.assigned_to is not None:
             project_ids = {run.project_id for _, run in selected_rows}
@@ -1415,6 +1418,10 @@ class ExecutionService:
             if running:
                 raise ValueError("Execution is already running.")
             raise ValueError("Execution is already stopped.")
+        if running and current.assigned_to != user_id:
+            raise ProjectPermissionDenied(
+                "The execution must be assigned to the caller before it can be resumed."
+            )
 
         transition_at = datetime.now(timezone.utc)
         state_fields = (
@@ -1481,7 +1488,7 @@ class ExecutionService:
             execution_id=request.execution_id,
             user_id=request.user_id,
             running=False,
-            state=request.state,
+            state=ExecutionState.PAUSED,
             action="paused",
         )
 
@@ -1493,7 +1500,7 @@ class ExecutionService:
             execution_id=request.execution_id,
             user_id=request.user_id,
             running=True,
-            state=request.state,
+            state=ExecutionState.IN_PROGRESS,
             action="resumed",
         )
 

@@ -19,6 +19,8 @@ execution.
 - [Test execution architecture](docs/architecture_test_execution.md) documents
   implemented runs and executions, revision history, attachment timeline,
   completion workflow, permissions, and API contract.
+- [Execution assignee handoff refactor](docs/refactor_execution_assignee_handoff.md)
+  describes the proposed paused-execution reassignment flow.
 - [Platform administration design](docs/platform_administration_design.md)
   describes user administration, platform group assignment, and
   first-human-admin bootstrap. It also records implementation decisions.

@@ -32,6 +32,14 @@ import {
 import html2canvas from 'html2canvas';
 
 const UNASSIGNED = 'unassigned';
+const EXECUTION_STATE_OPTIONS = [
+  { value: 'done', label: 'DONE' },
+  { value: 'all', label: 'ALL' },
+  { value: 'not_done', label: 'NOT DONE' },
+  { value: 'ready', label: 'READY' },
+  { value: 'running', label: 'RUNNING' },
+];
+const EXECUTION_REFRESH_INTERVAL_MS = 30_000;
 const ENVIRONMENT_FIELDS_STORAGE_KEY =
   'testarray.runExecutionHiddenEnvironmentFieldsByShape';
 const LEGACY_ENVIRONMENT_FIELDS_STORAGE_KEY =
@@ -89,7 +97,23 @@ function environmentShapeKey(version) {
     : String(version.environment_shape_id);
 }
 
+function executionPageShapeBounds(executions) {
+  const firstExecution = executions[0];
+  const lastExecution = executions[executions.length - 1];
+  return {
+    firstShapeKey: firstExecution
+      ? environmentShapeKey(firstExecution.test_case_version)
+      : null,
+    lastShapeKey: lastExecution
+      ? environmentShapeKey(lastExecution.test_case_version)
+      : null,
+  };
+}
+
 function environmentKey(execution) {
+  if (execution.environment_group_id) {
+    return execution.environment_group_id;
+  }
   return JSON.stringify([
     environmentShapeKey(execution.test_case_version),
     stableValue(execution.environment),
@@ -115,6 +139,45 @@ function environmentLabel(environment, hiddenFields) {
     .join(' · ');
 }
 
+function executionMatchesFilters(execution, filters, run, currentUserId) {
+  const version = execution.test_case_version || {};
+  const assigneeMatches =
+    filters.assignee_ids === null ||
+    filters.assignee_ids.includes(execution.assigned_to) ||
+    (filters.include_unassigned && execution.assigned_to === null);
+  const readyToStart =
+    Boolean(run?.started_at) &&
+    !run.done_at &&
+    execution.valid &&
+    !execution.started_at &&
+    !execution.completed_at &&
+    execution.assigned_to === currentUserId;
+  const stateMatches =
+    filters.execution_state === 'done'
+      ? Boolean(execution.completed_at)
+      : filters.execution_state === 'not_done'
+        ? !execution.completed_at
+        : filters.execution_state === 'ready'
+          ? readyToStart
+          : filters.execution_state === 'running'
+            ? execution.running
+          : true;
+  return (
+    (filters.environment_group_ids === null ||
+      filters.environment_group_ids.includes(execution.environment_group_id)) &&
+    (filters.suite_ids === null ||
+      filters.suite_ids.includes(version.suite_id)) &&
+    (filters.category_ids === null ||
+      filters.category_ids.includes(version.category_id)) &&
+    assigneeMatches &&
+    (!filters.test_case_search ||
+      (version.name || '')
+        .toLocaleLowerCase()
+        .includes(filters.test_case_search.trim().toLocaleLowerCase())) &&
+    stateMatches
+  );
+}
+
 function environmentSearchMatches(environment, expression) {
   if (!expression) {
     return true;
@@ -128,51 +191,6 @@ function environmentSearchMatches(environment, expression) {
     )
     .join(' ');
   return expression.test(searchableEnvironment);
-}
-
-function executionSuiteName(execution) {
-  return (
-    execution.test_suite_name ||
-    execution.test_case_version?.test_suite_name ||
-    'UNKNOWN SUITE'
-  );
-}
-
-function executionCategoryName(execution) {
-  return execution.test_case_version?.category_name || 'UNKNOWN CATEGORY';
-}
-
-function executionCaseName(execution) {
-  return (
-    execution.test_case_version?.name ||
-    `TEST CASE VERSION ${execution.test_case_version_id}`
-  );
-}
-
-function executionAssigneeValue(execution) {
-  return execution.assigned_to === null
-    ? UNASSIGNED
-    : String(execution.assigned_to);
-}
-
-function makeFilterOptions(
-  values,
-  selectedValues,
-  labels = new Map(),
-  unavailableLabel,
-) {
-  const optionValues = new Set(values);
-  selectedValues?.forEach((value) => optionValues.add(value));
-  return [...optionValues]
-    .map((value) => ({
-      value,
-      label: labels.get(value) || unavailableLabel || value,
-    }))
-    .sort((left, right) =>
-      left.label.localeCompare(right.label, undefined, {
-        sensitivity: 'base',
-      }),
-    );
 }
 
 function compileRegex(value) {
@@ -250,7 +268,7 @@ function ExecutionSlicer({
       <div className="run-execution-slicer-options">
         {visibleOptions.map((option) => (
           <label
-            className={`run-execution-slicer-option${option.available === false ? ' is-unavailable' : ''}`}
+            className="run-execution-slicer-option"
             key={option.value}
             title={option.label}
           >
@@ -273,22 +291,16 @@ function ExecutionSlicer({
   );
 }
 
-function ExecutionRegexFilter({ label, value, onChange, result }) {
+function ExecutionTextFilter({ label, value, onChange }) {
   return (
     <label className="run-execution-slicer-search">
       <span>{label}</span>
       <input
         type="search"
         value={value}
-        aria-invalid={Boolean(result.error)}
         onChange={(event) => onChange(event.target.value)}
-        placeholder={`Regex search ${label.toLocaleLowerCase()}...`}
+        placeholder={`Filter ${label.toLocaleLowerCase()}...`}
       />
-      {result.error && (
-        <small className="run-execution-slicer-error" role="alert">
-          {result.error}
-        </small>
-      )}
     </label>
   );
 }
@@ -406,9 +418,6 @@ function ExecutionDetailsDialog({
     execution.status_id === null ? '' : String(execution.status_id),
   );
   const [actualResult, setActualResult] = useState(execution.actual_result || '');
-  const [transitionState, setTransitionState] = useState(
-    execution.running ? 'Paused' : 'In progress',
-  );
   const [environmentDraft, setEnvironmentDraft] = useState(
     execution.environment || {},
   );
@@ -513,7 +522,6 @@ function ExecutionDetailsDialog({
         setDetailsLoaded(true);
         setDetails(loadedDetails);
         setAttachments(loadedDetails.attachments || []);
-        setTransitionState(loadedDetails.running ? 'Paused' : 'In progress');
         setAssignedTo(
           loadedDetails.assigned_to === null
             ? ''
@@ -676,12 +684,14 @@ function ExecutionDetailsDialog({
     Boolean(details.started_at) &&
     !details.running &&
     details.valid &&
-    !details.completed_at;
+    !details.completed_at &&
+    details.assigned_to === currentUser?.id;
   const canAssign =
     !run.done_at &&
-    !details.started_at &&
     details.valid &&
-    !details.completed_at;
+    !details.completed_at &&
+    !details.running &&
+    (!details.started_at || Boolean(run.started_at));
   const canComplete =
     Boolean(run.started_at) &&
     !run.done_at &&
@@ -729,6 +739,9 @@ function ExecutionDetailsDialog({
         updated.assigned_to === null ? '' : String(updated.assigned_to),
       );
       onExecutionUpdated(updated.id, updated);
+      if (historyOpen) {
+        await loadHistory();
+      }
       setStatusMessage('ASSIGNMENT SAVED.');
     } catch (requestError) {
       setError(requestError.message || 'Unable to save assignment.');
@@ -892,15 +905,11 @@ function ExecutionDetailsDialog({
       if (!detailsLoaded) {
         throw new Error('Load execution details successfully before changing its state.');
       }
-      const state = transitionState.trim();
-      if (!state) {
-        throw new Error('Execution state cannot be empty.');
-      }
 
       const currentDetails = action === 'pause' ? await saveExecution() : details;
       const responses = await api.post(
         `/executions/${details.id}/${action}`,
-        { state },
+        {},
       );
       if (!Array.isArray(responses) || responses.length === 0) {
         throw new Error(`The API did not return the ${action}d execution.`);
@@ -911,7 +920,6 @@ function ExecutionDetailsDialog({
         revision_created_by_email: currentUser?.email || null,
       };
       setDetails(transitioned);
-      setTransitionState(action === 'pause' ? 'In progress' : 'Paused');
       onExecutionUpdated(transitioned.id, transitioned);
       setStatusMessage(
         action === 'pause' ? 'EXECUTION PAUSED.' : 'EXECUTION RESUMED.',
@@ -1493,20 +1501,6 @@ function ExecutionDetailsDialog({
               <div><dt>COMPLETED AT</dt><dd>{details.completed_at ? new Date(details.completed_at).toLocaleString() : 'INCOMPLETE'}</dd></div>
               <div><dt>VALIDITY</dt><dd>{details.valid ? 'VALID' : 'INVALIDATED'}</dd></div>
             </dl>
-            {(canPause || canResume) && (
-              <label className="execution-dialog-field execution-dialog-transition-state">
-                <span>
-                  STATE AFTER {canPause ? 'PAUSING' : 'RESUMING'}
-                </span>
-                <input
-                  type="text"
-                  maxLength={255}
-                  value={transitionState}
-                  disabled={saving || !detailsLoaded}
-                  onChange={(event) => setTransitionState(event.target.value)}
-                />
-              </label>
-            )}
             <section>
               <h3>RELATED EXECUTIONS</h3>
               {(details.references || []).length === 0 ? (
@@ -1554,7 +1548,7 @@ function ExecutionDetailsDialog({
             <button
               className="technical-button technical-button-secondary execution-dialog-action"
               type="button"
-              disabled={saving || !detailsLoaded || !transitionState.trim()}
+              disabled={saving || !detailsLoaded}
               onClick={() => handleRunningTransition('pause')}
               title="Save current changes and pause active-time accumulation"
             >
@@ -1568,7 +1562,7 @@ function ExecutionDetailsDialog({
             <button
               className="technical-button execution-dialog-action"
               type="button"
-              disabled={saving || !detailsLoaded || !transitionState.trim()}
+              disabled={saving || !detailsLoaded}
               onClick={() => handleRunningTransition('resume')}
               title="Resume active-time accumulation"
             >
@@ -1660,6 +1654,16 @@ function RunExecutionsPage({ currentUser }) {
   const runId = Number(runIdParam);
   const navigate = useNavigate();
   const [run, setRun] = useState(null);
+  const [filterOptions, setFilterOptions] = useState(null);
+  const [completionOverrides, setCompletionOverrides] = useState(new Map());
+  const [filterOptionsError, setFilterOptionsError] = useState('');
+  const [projectError, setProjectError] = useState('');
+  const [pageSegments, setPageSegments] = useState([]);
+  const [pageLoading, setPageLoading] = useState(false);
+  const [pageError, setPageError] = useState('');
+  const [pageRetryState, setPageRetryState] = useState(null);
+  const [selectedExecutionSnapshot, setSelectedExecutionSnapshot] =
+    useState(null);
   const [project, setProject] = useState(null);
   const [runAnalytics, setRunAnalytics] = useState(null);
   const [runEnvironmentAnalytics, setRunEnvironmentAnalytics] = useState(null);
@@ -1684,6 +1688,15 @@ function RunExecutionsPage({ currentUser }) {
   const [selectedSuites, setSelectedSuites] = useState(null);
   const [selectedCategories, setSelectedCategories] = useState(null);
   const [selectedAssignees, setSelectedAssignees] = useState(null);
+  const [appliedFilters, setAppliedFilters] = useState({
+    environment_group_ids: null,
+    suite_ids: null,
+    category_ids: null,
+    assignee_ids: null,
+    include_unassigned: false,
+    test_case_search: '',
+    execution_state: 'all',
+  });
   const [selectedExecutionIds, setSelectedExecutionIds] = useState(new Set());
   const [assignmentUsers, setAssignmentUsers] = useState([]);
   const [assignmentUsersLoading, setAssignmentUsersLoading] = useState(false);
@@ -1694,7 +1707,8 @@ function RunExecutionsPage({ currentUser }) {
   const [bulkAssigneeQuery, setBulkAssigneeQuery] = useState('');
   const [bulkAssigneeOpen, setBulkAssigneeOpen] = useState(false);
   const [bulkAssigneeActiveIndex, setBulkAssigneeActiveIndex] = useState(-1);
-  const [bulkActionsOpen, setBulkActionsOpen] = useState(true);
+  const [bulkActionsOpen, setBulkActionsOpen] = useState(false);
+  const [executionStateFilter, setExecutionStateFilter] = useState('all');
   const [executionExportBusy, setExecutionExportBusy] = useState(false);
   const [executionExportError, setExecutionExportError] = useState('');
   const [expandedEnvironments, setExpandedEnvironments] = useState(new Set());
@@ -1720,8 +1734,115 @@ function RunExecutionsPage({ currentUser }) {
   const runHeaderElementRef = useRef(null);
   const runHeaderContentRef = useRef(null);
   const runCompactHeaderRef = useRef(null);
+  const pageSentinelRef = useRef(null);
+  const previousPageSentinelRef = useRef(null);
+  const executionListRef = useRef(null);
+  const pageSegmentElementsRef = useRef(new Map());
+  const pageSegmentKeyRef = useRef(0);
+  const pageSegmentsRef = useRef(pageSegments);
+  const pageRequestLockRef = useRef(false);
+  const refreshRequestLockRef = useRef(false);
+  const pendingPageRequestRef = useRef([]);
+  const pendingMutationRefreshRef = useRef(new Map());
+  const loadExecutionWindowRef = useRef(null);
+  const refreshExecutionRowsRef = useRef(null);
+  const flushPendingPageRequestRef = useRef(null);
+  const refreshFailureCountRef = useRef(0);
+  const nextRefreshAllowedAtRef = useRef(0);
+  const lastScrollYRef = useRef(0);
+  const scrollDirectionRef = useRef('down');
+  const pendingPrependSegmentRef = useRef(null);
+  const checkPageEdgesRef = useRef(null);
   const closePreferences = useCallback(() => setPreferencesOpen(false), []);
   useClickOutside(runHeaderRef, preferencesOpen, closePreferences);
+
+  useEffect(() => {
+    const handleScroll = () => {
+      const currentScrollY = window.scrollY;
+      if (currentScrollY !== lastScrollYRef.current) {
+        scrollDirectionRef.current =
+          currentScrollY > lastScrollYRef.current ? 'down' : 'up';
+        lastScrollYRef.current = currentScrollY;
+      }
+      checkPageEdgesRef.current?.(false);
+      const segments = pageSegmentsRef.current;
+      const loadedSegments = segments.filter((segment) => segment.loaded);
+      if (loadedSegments.length <= 1) {
+        return;
+      }
+      const viewportHeight = window.innerHeight || 800;
+      const candidates = segments
+        .map((segment, index) => {
+          const element = pageSegmentElementsRef.current.get(segment.key);
+          if (!element || !segment.loaded) {
+            return null;
+          }
+          const bounds = element.getBoundingClientRect();
+          const outsideViewport =
+            scrollDirectionRef.current === 'down'
+              ? bounds.bottom < -viewportHeight * 2.5
+              : bounds.top > viewportHeight * 2.5;
+          return outsideViewport ? { segment, index, height: bounds.height } : null;
+        })
+        .filter(Boolean);
+      if (candidates.length === 0) {
+        return;
+      }
+      const removableCount = Math.min(
+        candidates.length,
+        loadedSegments.length - 1,
+      );
+      const evicted = candidates
+        .slice(
+          scrollDirectionRef.current === 'down' ? 0 : -removableCount,
+          scrollDirectionRef.current === 'down'
+            ? removableCount
+            : undefined,
+        );
+      const evictedKeys = new Set(evicted.map(({ segment }) => segment.key));
+      const evictedIds = new Set(evicted.flatMap(({ segment }) => segment.ids));
+      const heights = new Map(
+        evicted.map(({ segment, height }) => [segment.key, height]),
+      );
+      pageSegmentsRef.current = segments.map((segment) =>
+        evictedKeys.has(segment.key)
+          ? {
+              ...segment,
+              loaded: false,
+              loading: false,
+              height: heights.get(segment.key),
+            }
+          : segment,
+      );
+      setPageSegments(pageSegmentsRef.current);
+      setRun((current) =>
+        current
+          ? {
+              ...current,
+              executions: current.executions.filter(
+                (execution) => !evictedIds.has(execution.id),
+              ),
+            }
+          : current,
+      );
+    };
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, []);
+
+  pageSegmentsRef.current = pageSegments;
+
+  useLayoutEffect(() => {
+    const segmentKey = pendingPrependSegmentRef.current;
+    if (!segmentKey) {
+      return;
+    }
+    pendingPrependSegmentRef.current = null;
+    const element = pageSegmentElementsRef.current.get(segmentKey);
+    if (element) {
+      window.scrollTo(0, window.scrollY + element.getBoundingClientRect().height + 8);
+    }
+  }, [pageSegments]);
 
   useEffect(() => {
     if (!headerScreenshotCopied) {
@@ -1882,35 +2003,68 @@ function RunExecutionsPage({ currentUser }) {
     }
 
     setLoading(true);
+    setPageSegments([]);
+    setRun(null);
     setError('');
-    api
-      .post('/runs/query', {
+    setFilterOptions(null);
+    setCompletionOverrides(new Map());
+    setFilterOptionsError('');
+    setProjectError('');
+    Promise.all([
+      api.post('/runs/query', {
         queries: [{ run_id: [runId] }],
         offset: 0,
         limit: 1,
-      })
-      .then(async (runs) => {
+      }),
+      api.post(`/runs/${runId}/executions/query`, {
+        filters: {
+          environment_group_ids: null,
+          suite_ids: null,
+          category_ids: null,
+          assignee_ids: null,
+          include_unassigned: false,
+          test_case_search: '',
+          execution_state: 'all',
+        },
+        target_size: 75,
+        cursor: null,
+      }),
+    ])
+      .then(([runs, pageResponse]) => {
         if (!active) {
           return;
         }
-        if (runs.length === 0) {
+        if (
+          !Array.isArray(runs) ||
+          runs.length === 0 ||
+          !Array.isArray(pageResponse) ||
+          pageResponse.length === 0
+        ) {
           setError('The selected run is unavailable.');
           return;
         }
-        const selectedRun = runs[0];
-        const projects = await api.post(
-          '/projects/query',
-          {
-            queries: [{ id: selectedRun.project_id }],
-            offset: 0,
-            limit: 1,
-          },
-        );
-        if (!active) {
-          return;
-        }
+        const page = pageResponse[0];
+        const selectedRun = {
+          ...runs[0],
+          executions: page.executions,
+        };
         setRun(selectedRun);
-        setProject(projects[0] || null);
+        const segmentKey = `execution-page-${pageSegmentKeyRef.current++}`;
+        setPageSegments([
+          {
+            key: segmentKey,
+            ids: page.executions.map((execution) => execution.id),
+            loaded: true,
+            loading: false,
+            height: 0,
+            cursor: null,
+            direction: 'reset',
+            ...executionPageShapeBounds(page.executions),
+            previousCursor: page.previous_cursor,
+            nextCursor: page.next_cursor,
+          },
+        ]);
+        setPageError('');
         setExpandedEnvironments(
           new Set(
             selectedRun.executions.map((execution) =>
@@ -1918,6 +2072,44 @@ function RunExecutionsPage({ currentUser }) {
             ),
           ),
         );
+        api
+          .post(`/runs/${runId}/execution-filters/query`, {})
+          .then((response) => {
+            if (!Array.isArray(response) || response.length === 0) {
+              throw new Error('Execution filter options are unavailable.');
+            }
+            if (active) {
+              setFilterOptions(response[0]);
+              setCompletionOverrides(new Map());
+              setFilterOptionsError('');
+            }
+          })
+          .catch((requestError) => {
+            if (active) {
+              setFilterOptionsError(
+                requestError.message || 'Unable to load filter options.',
+              );
+            }
+          });
+        api
+          .post('/projects/query', {
+            queries: [{ id: selectedRun.project_id }],
+            offset: 0,
+            limit: 1,
+          })
+          .then((projects) => {
+            if (active) {
+              setProject(projects[0] || null);
+            }
+          })
+          .catch((requestError) => {
+            if (active) {
+              setProject(null);
+              setProjectError(
+                requestError.message || 'Unable to load project details.',
+              );
+            }
+          });
       })
       .catch((requestError) => {
         if (active) {
@@ -2018,6 +2210,11 @@ function RunExecutionsPage({ currentUser }) {
 
   useEffect(() => {
     let active = true;
+    if (loading || !run?.id) {
+      return () => {
+        active = false;
+      };
+    }
     if (!Number.isInteger(runId) || runId <= 0) {
       setRunAnalyticsError('The selected run is invalid.');
       setRunAnalyticsLoading(false);
@@ -2055,21 +2252,15 @@ function RunExecutionsPage({ currentUser }) {
     return () => {
       active = false;
     };
-  }, [runId, runAnalyticsRetryKey]);
+  }, [loading, run?.id, runId, runAnalyticsRetryKey]);
 
   useEffect(() => {
-    let active = true;
-    if (!Number.isInteger(runId) || runId <= 0) {
-      setRunEnvironmentAnalyticsError('The selected run is invalid.');
-      setRunEnvironmentAnalyticsLoading(false);
-      return () => {
-        active = false;
-      };
+    if (!categoryAggregationsOpen || runEnvironmentAnalytics) {
+      return undefined;
     }
-
-    setRunEnvironmentAnalytics(null);
-    setRunEnvironmentAnalyticsError('');
+    let active = true;
     setRunEnvironmentAnalyticsLoading(true);
+    setRunEnvironmentAnalyticsError('');
     api
       .post(`/analytics/runs/${runId}/environments/query`, {})
       .then((response) => {
@@ -2092,26 +2283,285 @@ function RunExecutionsPage({ currentUser }) {
           setRunEnvironmentAnalyticsLoading(false);
         }
       });
-
     return () => {
       active = false;
     };
-  }, [runId, runAnalyticsRetryKey]);
+  }, [categoryAggregationsOpen, runEnvironmentAnalytics, runId, runAnalyticsRetryKey]);
 
-  const executions = useMemo(() => run?.executions || [], [run]);
-  const allExecutionsSelected =
-    executions.length > 0 &&
-    executions.every((execution) => selectedExecutionIds.has(execution.id));
-  const someExecutionsSelected =
-    !allExecutionsSelected &&
-    executions.some((execution) => selectedExecutionIds.has(execution.id));
+  const executions = useMemo(() => {
+    const rowsById = new Map(
+      (run?.executions || []).map((execution) => [execution.id, execution]),
+    );
+    if (pageSegments.length === 0) {
+      return [...rowsById.values()];
+    }
+    return pageSegments
+      .filter((segment) => segment.loaded)
+      .flatMap((segment) =>
+        segment.ids
+          .map((executionId) => rowsById.get(executionId))
+          .filter(Boolean),
+      );
+  }, [pageSegments, run]);
+  flushPendingPageRequestRef.current = () => {
+    if (
+      pageRequestLockRef.current ||
+      refreshRequestLockRef.current
+    ) {
+      return;
+    }
+    if (pendingMutationRefreshRef.current.size > 0) {
+      const pending = pendingMutationRefreshRef.current;
+      pendingMutationRefreshRef.current = new Map();
+      void refreshExecutionRowsRef.current?.(
+        [...pending.keys()],
+        {
+          revisionOverrides: Object.fromEntries(pending),
+          bypassBackoff: true,
+          queueIfBusy: true,
+        },
+      );
+      return;
+    }
+    if (pendingPageRequestRef.current.length === 0) {
+      return;
+    }
+    const pendingRequest = pendingPageRequestRef.current.shift();
+    window.setTimeout(
+      () =>
+        loadExecutionWindowRef.current?.(
+          pendingRequest.filters,
+          pendingRequest.cursor,
+          pendingRequest.direction,
+          pendingRequest.targetSegmentKey,
+        ),
+      0,
+    );
+  };
+  const refreshExecutionRows = useCallback(
+    async (
+      executionIds,
+      {
+        bypassBackoff = false,
+        revisionOverrides = {},
+        queueIfBusy = false,
+      } = {},
+    ) => {
+      if (
+        !executionIds.length ||
+        document.visibilityState === 'hidden'
+      ) {
+        return;
+      }
+      if (pageRequestLockRef.current || refreshRequestLockRef.current) {
+        if (queueIfBusy) {
+          executionIds.forEach((executionId) => {
+            const row = run?.executions.find(
+              (execution) => execution.id === executionId,
+            );
+            const revisionNumber =
+              revisionOverrides[executionId] ?? row?.revision_number;
+            if (revisionNumber !== undefined) {
+              pendingMutationRefreshRef.current.set(
+                executionId,
+                revisionNumber,
+              );
+            }
+          });
+        }
+        return;
+      }
+      if (!bypassBackoff && Date.now() < nextRefreshAllowedAtRef.current) {
+        return;
+      }
+      const currentRows = run?.executions || [];
+      const knownRows = currentRows.filter((row) =>
+        executionIds.includes(row.id),
+      );
+      if (!knownRows.length) {
+        return;
+      }
+      refreshRequestLockRef.current = true;
+      try {
+        const refresh = {
+          visible_execution_ids: [],
+          executions: [],
+        };
+        for (let offset = 0; offset < knownRows.length; offset += 200) {
+          const batch = knownRows.slice(offset, offset + 200);
+          const response = await api.post(
+            `/runs/${runId}/executions/refresh`,
+            {
+              revisions: Object.fromEntries(
+                batch.map((row) => [
+                  row.id,
+                  revisionOverrides[row.id] ?? row.revision_number,
+                ]),
+              ),
+            },
+          );
+          if (!Array.isArray(response) || response.length === 0) {
+            throw new Error('The execution refresh response is invalid.');
+          }
+          refresh.visible_execution_ids.push(
+            ...response[0].visible_execution_ids,
+          );
+          refresh.executions.push(...response[0].executions);
+        }
+        const changedRows = new Map(
+          refresh.executions.map((row) => [row.id, row]),
+        );
+        const visibleIds = new Set(refresh.visible_execution_ids);
+        const refreshedIds = new Set(knownRows.map((row) => row.id));
+        knownRows.forEach((previousExecution) => {
+          const refreshedExecution = changedRows.get(previousExecution.id);
+          if (!refreshedExecution || !visibleIds.has(previousExecution.id)) {
+            return;
+          }
+          const completedBefore = Boolean(previousExecution.completed_at);
+          const completedAfter = Boolean(refreshedExecution.completed_at);
+          if (completedBefore !== completedAfter) {
+            setCompletionOverrides((current) => {
+              const next = new Map(current);
+              const baseline =
+                next.get(previousExecution.id)?.baseline ?? completedBefore;
+              if (baseline === completedAfter) {
+                next.delete(previousExecution.id);
+              } else {
+                next.set(previousExecution.id, {
+                  baseline,
+                  completed: completedAfter,
+                });
+              }
+              return next;
+            });
+          }
+        });
+        const retainedIds = new Set(
+          currentRows
+            .filter(
+              (row) => refreshedIds.has(row.id) && visibleIds.has(row.id),
+            )
+            .map((row) => changedRows.get(row.id) || row)
+            .filter((row) =>
+              executionMatchesFilters(
+                row,
+                appliedFilters,
+                run,
+                currentUser?.id,
+              ),
+            )
+            .map((row) => row.id),
+        );
+        setRun((current) =>
+          current
+            ? {
+                ...current,
+                executions: current.executions
+                  .map((row) => changedRows.get(row.id) || row)
+                  .filter(
+                    (row) =>
+                      !refreshedIds.has(row.id) ||
+                      (visibleIds.has(row.id) &&
+                        executionMatchesFilters(
+                          row,
+                          appliedFilters,
+                          current,
+                          currentUser?.id,
+                        )),
+                  ),
+              }
+            : current,
+        );
+        setPageSegments((segments) =>
+          segments.map((segment) => ({
+            ...segment,
+            ids: segment.loaded
+              ? segment.ids.filter(
+                  (id) => !refreshedIds.has(id) || retainedIds.has(id),
+                )
+              : segment.ids,
+          })),
+        );
+        setSelectedExecutionIds((selected) => {
+          const next = new Set(selected);
+          [...next].forEach((id) => {
+            if (refreshedIds.has(id) && !retainedIds.has(id)) {
+              next.delete(id);
+            }
+          });
+          return next;
+        });
+        refreshFailureCountRef.current = 0;
+        nextRefreshAllowedAtRef.current = 0;
+        setPageError('');
+      } catch (requestError) {
+        if ([403, 404].includes(requestError.status)) {
+          setRun(null);
+          setError('This run is no longer available.');
+        } else {
+          refreshFailureCountRef.current += 1;
+          const backoffMs = Math.min(
+            300_000,
+            EXECUTION_REFRESH_INTERVAL_MS *
+              2 ** (refreshFailureCountRef.current - 1),
+          );
+          nextRefreshAllowedAtRef.current = Date.now() + backoffMs;
+          setPageError(
+            `Execution data may be stale: ${
+              requestError.message || 'refresh failed'
+            }`,
+          );
+        }
+      } finally {
+        refreshRequestLockRef.current = false;
+        flushPendingPageRequestRef.current?.();
+      }
+    },
+    [appliedFilters, currentUser?.id, run, runId],
+  );
+  refreshExecutionRowsRef.current = refreshExecutionRows;
+
+  useEffect(() => {
+    if (!run?.id) {
+      return undefined;
+    }
+    let active = true;
+    const refresh = () => {
+      if (
+        active &&
+        document.visibilityState === 'visible' &&
+        !pageRequestLockRef.current
+      ) {
+        void refreshExecutionRows((run.executions || []).map((row) => row.id));
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (active && document.visibilityState === 'visible') {
+        void refreshExecutionRows(
+          (run.executions || []).map((row) => row.id),
+          { bypassBackoff: true },
+        );
+      }
+    };
+    const timerId = window.setInterval(
+      refresh,
+      EXECUTION_REFRESH_INTERVAL_MS,
+    );
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      active = false;
+      window.clearInterval(timerId);
+      document.removeEventListener(
+        'visibilitychange',
+        handleVisibilityChange,
+      );
+    };
+  }, [refreshExecutionRows, run]);
+
   const environmentRegex = useMemo(
     () => compileRegex(environmentSearch),
     [environmentSearch],
-  );
-  const testCaseRegex = useMemo(
-    () => compileRegex(testCaseSearch),
-    [testCaseSearch],
   );
   const suiteRegex = useMemo(() => compileRegex(suiteSearch), [suiteSearch]);
   const categoryRegex = useMemo(
@@ -2124,7 +2574,15 @@ function RunExecutionsPage({ currentUser }) {
   );
   const environmentShapeOptions = useMemo(() => {
     const shapes = new Map();
-    executions.forEach((execution) => {
+    const shapeSources =
+      filterOptions?.environments?.map((option) => ({
+        environment: option.environment,
+        test_case_version: {
+          environment_shape_id: option.environment_shape_id,
+          environment_shape: option.environment_shape,
+        },
+      })) || executions;
+    shapeSources.forEach((execution) => {
       const version = execution.test_case_version;
       const key = environmentShapeKey(version);
       if (!shapes.has(key)) {
@@ -2162,7 +2620,7 @@ function RunExecutionsPage({ currentUser }) {
           sensitivity: 'base',
         }),
       );
-  }, [executions]);
+  }, [executions, filterOptions]);
   const environmentAggregateGroups = useMemo(() => {
     const groups = new Map();
     (runEnvironmentAnalytics?.environments || []).forEach((aggregate) => {
@@ -2247,217 +2705,68 @@ function RunExecutionsPage({ currentUser }) {
       }
       groups.get(key).executions.push(execution);
     });
-    return [...groups.values()].sort((left, right) => {
-      const shapeOrder = left.shapeLabel.localeCompare(
-        right.shapeLabel,
-        undefined,
-        { sensitivity: 'base' },
-      );
-      return shapeOrder || left.label.localeCompare(right.label, undefined, {
-        sensitivity: 'base',
-      });
-    });
+    return [...groups.values()];
   }, [executions, hiddenEnvironmentFields]);
 
-  const searchMatchedExecutions = useMemo(() => {
-    if (environmentRegex.error || testCaseRegex.error) {
-      return [];
-    }
-    return executions.filter(
-      (execution) =>
-        environmentSearchMatches(
-          execution.environment,
-          environmentRegex.expression,
-        ) &&
-        (!testCaseRegex.expression ||
-          testCaseRegex.expression.test(executionCaseName(execution))),
-    );
-  }, [
-    executions,
-    environmentRegex.error,
-    environmentRegex.expression,
-    testCaseRegex.error,
-    testCaseRegex.expression,
-  ]);
   const suiteOptions = useMemo(
-    () => {
-      const availableSuites = new Set(
-        searchMatchedExecutions
-          .filter(
-            (execution) =>
-              (selectedEnvironments === null ||
-                selectedEnvironments.includes(environmentKey(execution))) &&
-              (selectedCategories === null ||
-                selectedCategories.includes(executionCategoryName(execution))) &&
-              (selectedAssignees === null ||
-                selectedAssignees.includes(executionAssigneeValue(execution))),
-          )
-          .map(executionSuiteName),
-      );
-      return makeFilterOptions(
-        searchMatchedExecutions.map(executionSuiteName),
-        selectedSuites,
-      ).map((option) => ({
-        ...option,
-        available: availableSuites.has(option.value),
-      }));
-    },
-    [
-      searchMatchedExecutions,
-      selectedEnvironments,
-      selectedAssignees,
-      selectedCategories,
-      selectedSuites,
-    ],
+    () =>
+      (filterOptions?.suites || []).map((option) => ({
+        value: String(option.id),
+        label: option.name,
+      })),
+    [filterOptions],
   );
   const categoryOptions = useMemo(
-    () => {
-      const availableCategories = new Set(
-        searchMatchedExecutions
-          .filter(
-            (execution) =>
-              (selectedEnvironments === null ||
-                selectedEnvironments.includes(environmentKey(execution))) &&
-              (selectedSuites === null ||
-                selectedSuites.includes(executionSuiteName(execution))) &&
-              (selectedAssignees === null ||
-                selectedAssignees.includes(executionAssigneeValue(execution))),
-          )
-          .map(executionCategoryName),
-      );
-      return makeFilterOptions(
-        searchMatchedExecutions.map(executionCategoryName),
-        selectedCategories,
-      ).map((option) => ({
-        ...option,
-        available: availableCategories.has(option.value),
-      }));
-    },
-    [
-      searchMatchedExecutions,
-      selectedEnvironments,
-      selectedAssignees,
-      selectedCategories,
-      selectedSuites,
-    ],
+    () =>
+      (filterOptions?.categories || []).map((option) => ({
+        value: String(option.id),
+        label: option.name,
+      })),
+    [filterOptions],
   );
   const assigneeOptions = useMemo(
-    () => {
-      const labels = new Map([
-        [UNASSIGNED, 'UNASSIGNED'],
-        ...executions
-          .filter((execution) => execution.assigned_to !== null)
-          .map((execution) => [
-            String(execution.assigned_to),
-            assigneeLabel(execution),
-          ]),
-      ]);
-      const availableAssignees = new Set(
-        searchMatchedExecutions
-          .filter(
-            (execution) =>
-              (selectedEnvironments === null ||
-                selectedEnvironments.includes(environmentKey(execution))) &&
-              (selectedSuites === null ||
-                selectedSuites.includes(executionSuiteName(execution))) &&
-              (selectedCategories === null ||
-                selectedCategories.includes(executionCategoryName(execution))),
-          )
-          .map(executionAssigneeValue),
-      );
-      return makeFilterOptions(
-        searchMatchedExecutions.map(executionAssigneeValue),
-        selectedAssignees,
-        labels,
-      ).map((option) => ({
-        ...option,
-        available: availableAssignees.has(option.value),
-      }));
-    },
-    [
-      executions,
-      searchMatchedExecutions,
-      selectedEnvironments,
-      selectedAssignees,
-      selectedCategories,
-      selectedSuites,
-    ],
+    () =>
+      (filterOptions?.assignees || []).map((option) => ({
+        value: option.id === null ? UNASSIGNED : String(option.id),
+        label: option.label,
+      })),
+    [filterOptions],
   );
-  const environmentOptions = useMemo(() => {
-    const environmentGroupsByKey = new Map(
-      environmentGroups.map((group) => [group.key, group]),
-    );
-    const availableEnvironments = new Set(
-      searchMatchedExecutions
-        .filter(
-          (execution) =>
-            (selectedSuites === null ||
-              selectedSuites.includes(executionSuiteName(execution))) &&
-            (selectedCategories === null ||
-              selectedCategories.includes(executionCategoryName(execution))) &&
-            (selectedAssignees === null ||
-              selectedAssignees.includes(executionAssigneeValue(execution))),
-        )
-        .map(environmentKey),
-    );
-    const labels = new Map(
-      Array.from(environmentGroupsByKey, ([key, group]) => [
-        key,
-        group.label,
-      ]),
-    );
-    return makeFilterOptions(
-      searchMatchedExecutions.map(environmentKey),
-      selectedEnvironments,
-      labels,
-      'UNAVAILABLE ENVIRONMENT',
-    ).map((option) => ({
-      ...option,
-      available: availableEnvironments.has(option.value),
-      environment: environmentGroupsByKey.get(option.value)?.environment,
-    }));
-  }, [
-    environmentGroups,
-    searchMatchedExecutions,
-    selectedAssignees,
-    selectedCategories,
-    selectedEnvironments,
-    selectedSuites,
-  ]);
+  const environmentOptions = useMemo(
+    () =>
+      (filterOptions?.environments || []).map((option) => ({
+        value: option.group_id,
+        label: option.label,
+        environment: option.environment,
+      })),
+    [filterOptions],
+  );
+
+  const refreshFilterOptions = useCallback(async () => {
+    try {
+      const response = await api.post(
+        `/runs/${runId}/execution-filters/query`,
+        {},
+      );
+      if (!Array.isArray(response) || response.length === 0) {
+        throw new Error('Execution filter options are unavailable.');
+      }
+      setFilterOptions(response[0]);
+      setCompletionOverrides(new Map());
+      setFilterOptionsError('');
+    } catch (requestError) {
+      setFilterOptionsError(
+        requestError.message || 'Unable to refresh filter options.',
+      );
+    }
+  }, [runId]);
 
   const visibleEnvironmentGroups = useMemo(
     () =>
       environmentGroups
-        .filter(
-          (group) =>
-            !environmentRegex.error &&
-            (selectedEnvironments === null ||
-              selectedEnvironments.includes(group.key)) &&
-            environmentSearchMatches(
-              group.environment,
-              environmentRegex.expression,
-            ),
-        )
         .map((group) => {
-          const visibleExecutions = group.executions.filter((execution) => {
-            const suiteName = executionSuiteName(execution);
-            const categoryName = executionCategoryName(execution);
-            const caseName = executionCaseName(execution);
-            const assignee = executionAssigneeValue(execution);
-            return (
-              (selectedSuites === null ||
-                selectedSuites.includes(suiteName)) &&
-              (selectedCategories === null ||
-                selectedCategories.includes(categoryName)) &&
-              !testCaseRegex.error &&
-              (!testCaseRegex.expression ||
-                testCaseRegex.expression.test(caseName)) &&
-              (selectedAssignees === null ||
-                selectedAssignees.includes(assignee))
-            );
-          });
           const categories = new Map();
-          visibleExecutions.forEach((execution) => {
+          group.executions.forEach((execution) => {
             const name =
               execution.test_case_version?.category_name || 'UNKNOWN CATEGORY';
             if (!categories.has(name)) {
@@ -2488,18 +2797,41 @@ function RunExecutionsPage({ currentUser }) {
           };
         })
         .filter((group) => group.categories.length > 0),
-    [
-      environmentGroups,
-      environmentRegex.error,
-      environmentRegex.expression,
-      selectedEnvironments,
-      testCaseRegex.error,
-      testCaseRegex.expression,
-      selectedAssignees,
-      selectedCategories,
-      selectedSuites,
-    ],
+    [environmentGroups],
   );
+  const visibleEnvironmentGroupsBySegment = useMemo(() => {
+    const groupsBySegment = new Map();
+    pageSegments.forEach((segment) => {
+      if (!segment.loaded) {
+        groupsBySegment.set(segment.key, []);
+        return;
+      }
+      const segmentExecutionIds = new Set(segment.ids);
+      groupsBySegment.set(
+        segment.key,
+        visibleEnvironmentGroups
+          .map((group) => ({
+            ...group,
+            categories: group.categories
+              .map((category) => ({
+                ...category,
+                executions: category.executions.filter((execution) =>
+                  segmentExecutionIds.has(execution.id),
+                ),
+              }))
+              .filter((category) => category.executions.length > 0),
+          }))
+          .filter((group) => group.categories.length > 0)
+          .map((group) => ({
+            ...group,
+            executions: group.categories.flatMap(
+              (category) => category.executions,
+            ),
+          })),
+      );
+    });
+    return groupsBySegment;
+  }, [pageSegments, visibleEnvironmentGroups]);
 
   const toggleSetValue = (setter, id) =>
     setter((current) => {
@@ -2522,19 +2854,397 @@ function RunExecutionsPage({ currentUser }) {
     setSelectedSuites(null);
     setSelectedCategories(null);
     setSelectedAssignees(null);
+    setExecutionStateFilter('all');
+    const clearedFilters = {
+      environment_group_ids: null,
+      suite_ids: null,
+      category_ids: null,
+      assignee_ids: null,
+      include_unassigned: false,
+      test_case_search: '',
+      execution_state: 'all',
+    };
+    setAppliedFilters(clearedFilters);
+    setSelectedExecutionIds(new Set());
+    void refreshFilterOptions();
+    void loadExecutionWindow(clearedFilters, null, 'reset');
   };
   const hasActiveFilters =
-    Boolean(environmentSearch) ||
     Boolean(testCaseSearch) ||
+    Boolean(environmentSearch) ||
     Boolean(suiteSearch) ||
     Boolean(categorySearch) ||
     Boolean(assigneeSearch) ||
     selectedEnvironments !== null ||
     selectedSuites !== null ||
     selectedCategories !== null ||
-    selectedAssignees !== null;
+    selectedAssignees !== null ||
+    executionStateFilter !== 'all';
+
+  const draftExecutionFilters = {
+    environment_group_ids: selectedEnvironments,
+    suite_ids:
+      selectedSuites === null
+        ? null
+        : selectedSuites.map((id) => Number(id)),
+    category_ids:
+      selectedCategories === null
+        ? null
+        : selectedCategories.map((id) => Number(id)),
+    assignee_ids:
+      selectedAssignees === null
+        ? null
+        : selectedAssignees
+            .filter((id) => id !== UNASSIGNED)
+            .map((id) => Number(id)),
+    include_unassigned:
+      selectedAssignees !== null && selectedAssignees.includes(UNASSIGNED),
+    test_case_search: testCaseSearch,
+    execution_state: executionStateFilter,
+  };
+
+  const loadExecutionWindow = useCallback(
+    async (filters, cursor, direction, targetSegmentKey = null) => {
+      if (!Number.isInteger(runId) || runId <= 0) {
+        return;
+      }
+      if (pageRequestLockRef.current || refreshRequestLockRef.current) {
+        const pendingRequest = {
+          filters,
+          cursor,
+          direction,
+          targetSegmentKey,
+        };
+        const alreadyQueued = pendingPageRequestRef.current.some(
+          (request) =>
+            request.cursor === cursor &&
+            request.direction === direction &&
+            request.targetSegmentKey === targetSegmentKey,
+        );
+        if (!alreadyQueued) {
+          pendingPageRequestRef.current.push(pendingRequest);
+        }
+        setPageLoading(true);
+        return;
+      }
+      pageRequestLockRef.current = true;
+      setPageLoading(true);
+      setPageError('');
+      if (targetSegmentKey) {
+        setPageSegments((segments) =>
+          segments.map((segment) =>
+            segment.key === targetSegmentKey
+              ? { ...segment, loading: true }
+              : segment,
+          ),
+        );
+      }
+      try {
+        const response = await api.post(
+          `/runs/${runId}/executions/query`,
+          {
+            filters,
+            target_size: 75,
+            cursor,
+          },
+        );
+        if (!Array.isArray(response) || response.length === 0) {
+          throw new Error('The execution page response is invalid.');
+        }
+        const page = response[0];
+        setPageRetryState(null);
+        const mergeExecutionRows = (current, rows) => {
+          if (!current) {
+            return current;
+          }
+          const rowsById = new Map(
+            current.executions.map((execution) => [
+              execution.id,
+              execution,
+            ]),
+          );
+          rows.forEach((execution) => rowsById.set(execution.id, execution));
+          return { ...current, executions: [...rowsById.values()] };
+        };
+        if (targetSegmentKey) {
+          setRun((current) => mergeExecutionRows(current, page.executions));
+          setPageSegments((segments) =>
+            segments.map((segment) =>
+              segment.key === targetSegmentKey
+                ? {
+                    ...segment,
+                    ids: page.executions.map((execution) => execution.id),
+                    loaded: true,
+                    loading: false,
+                    height: 0,
+                    ...executionPageShapeBounds(page.executions),
+                    previousCursor: page.previous_cursor,
+                    nextCursor: page.next_cursor,
+                  }
+                : segment,
+            ),
+          );
+          return;
+        }
+
+        const newSegment = {
+          key: `execution-page-${pageSegmentKeyRef.current++}`,
+          ids: page.executions.map((execution) => execution.id),
+          loaded: true,
+          loading: false,
+          height: 0,
+          cursor,
+          direction,
+          ...executionPageShapeBounds(page.executions),
+          previousCursor: page.previous_cursor,
+          nextCursor: page.next_cursor,
+        };
+        if (direction === 'reset') {
+          setAppliedFilters(filters);
+          setRun((current) =>
+            current ? { ...current, executions: page.executions } : current,
+          );
+          setPageSegments([newSegment]);
+          setSelectedExecutionIds(new Set());
+          window.scrollTo(0, 0);
+        } else if (direction === 'next') {
+          setRun((current) => mergeExecutionRows(current, page.executions));
+          setPageSegments((segments) =>
+            segments.some((segment) => segment.cursor === cursor)
+              ? segments
+              : [...segments, newSegment],
+          );
+        } else if (direction === 'previous') {
+          pendingPrependSegmentRef.current = newSegment.key;
+          setRun((current) => mergeExecutionRows(current, page.executions));
+          setPageSegments((segments) =>
+            segments.some((segment) => segment.cursor === cursor)
+              ? segments
+              : [newSegment, ...segments],
+          );
+        }
+        setExpandedEnvironments((expanded) => {
+          const next = new Set(expanded);
+          page.executions.forEach((execution) =>
+            next.add(environmentKey(execution)),
+          );
+          return next;
+        });
+      } catch (requestError) {
+        if (targetSegmentKey) {
+          setPageSegments((segments) =>
+            segments.map((segment) =>
+              segment.key === targetSegmentKey
+                ? { ...segment, loading: false }
+                : segment,
+            ),
+          );
+        }
+        setPageRetryState({
+          filters,
+          cursor,
+          direction,
+          targetSegmentKey,
+        });
+        setPageError(requestError.message || 'Unable to load executions.');
+      } finally {
+        pageRequestLockRef.current = false;
+        setPageLoading(false);
+        flushPendingPageRequestRef.current?.();
+      }
+    },
+    [runId],
+  );
+  loadExecutionWindowRef.current = loadExecutionWindow;
+
+  const previousCursor = pageSegments[0]?.previousCursor || null;
+  const nextCursor =
+    pageSegments[pageSegments.length - 1]?.nextCursor || null;
+
+  const rehydrateExecutionSegment = useCallback(
+    (segmentKey) => {
+      const segment = pageSegmentsRef.current.find(
+        (candidate) => candidate.key === segmentKey,
+      );
+      if (!segment || segment.loaded || segment.loading) {
+        return;
+      }
+      void loadExecutionWindow(
+        appliedFilters,
+        segment.cursor,
+        segment.direction,
+        segment.key,
+      );
+    },
+    [appliedFilters, loadExecutionWindow],
+  );
+
+  checkPageEdgesRef.current = (allowEitherDirection = false) => {
+    if (pageRequestLockRef.current || refreshRequestLockRef.current) {
+      return;
+    }
+    const segments = pageSegmentsRef.current;
+    const first = segments[0];
+    const last = segments[segments.length - 1];
+    const viewportHeight = window.innerHeight || 800;
+    const prefetchDistance = Math.max(900, viewportHeight * 1.25);
+    const nextSentinel = pageSentinelRef.current;
+    const previousSentinel = previousPageSentinelRef.current;
+
+    if (
+      last?.nextCursor &&
+      nextSentinel &&
+      nextSentinel.getBoundingClientRect().top <=
+        viewportHeight + prefetchDistance &&
+      (allowEitherDirection || scrollDirectionRef.current === 'down')
+    ) {
+      void loadExecutionWindow(
+        appliedFilters,
+        last.nextCursor,
+        'next',
+      );
+      return;
+    }
+    if (
+      first?.previousCursor &&
+      previousSentinel &&
+      previousSentinel.getBoundingClientRect().bottom >=
+        -prefetchDistance &&
+      (allowEitherDirection || scrollDirectionRef.current === 'up')
+    ) {
+      void loadExecutionWindow(
+        appliedFilters,
+        first.previousCursor,
+        'previous',
+      );
+    }
+  };
+
+  useEffect(() => {
+    const list = executionListRef.current;
+    if (!list || typeof ResizeObserver === 'undefined') {
+      return undefined;
+    }
+    let frameId = 0;
+    const observer = new ResizeObserver(() => {
+      if (frameId) {
+        window.cancelAnimationFrame(frameId);
+      }
+      frameId = window.requestAnimationFrame(() => {
+        frameId = 0;
+        checkPageEdgesRef.current?.(true);
+      });
+    });
+    observer.observe(list);
+    return () => {
+      observer.disconnect();
+      if (frameId) {
+        window.cancelAnimationFrame(frameId);
+      }
+    };
+  }, [pageSegments]);
+
+  useEffect(() => {
+    const placeholders = executionListRef.current?.querySelectorAll(
+      '[data-page-placeholder="true"]',
+    );
+    if (!placeholders?.length) {
+      return undefined;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            rehydrateExecutionSegment(
+              entry.target.getAttribute('data-segment-key'),
+            );
+          }
+        });
+      },
+      { rootMargin: '800px 0px' },
+    );
+    placeholders.forEach((placeholder) => observer.observe(placeholder));
+    return () => observer.disconnect();
+  }, [pageSegments, rehydrateExecutionSegment]);
+
+  const applyFilters = (filters = draftExecutionFilters) => {
+    setSelectedExecutionIds(new Set());
+    void loadExecutionWindow(filters, null, 'reset');
+    void refreshFilterOptions();
+  };
+
+  useEffect(() => {
+    const sentinel = pageSentinelRef.current;
+    if (!sentinel || !nextCursor || pageLoading) {
+      return undefined;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (
+          scrollDirectionRef.current === 'down' &&
+          entries.some((entry) => entry.isIntersecting)
+        ) {
+          void loadExecutionWindow(appliedFilters, nextCursor, 'next');
+        }
+      },
+      { rootMargin: '1500px 0px' },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [appliedFilters, loadExecutionWindow, nextCursor, pageLoading]);
+
+  useEffect(() => {
+    const sentinel = previousPageSentinelRef.current;
+    if (!sentinel || !previousCursor || pageLoading) {
+      return undefined;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (
+          scrollDirectionRef.current === 'up' &&
+          entries.some((entry) => entry.isIntersecting)
+        ) {
+          void loadExecutionWindow(
+            appliedFilters,
+            previousCursor,
+            'previous',
+          );
+        }
+      },
+      { rootMargin: '1500px 0px' },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [appliedFilters, loadExecutionWindow, pageLoading, previousCursor]);
 
   const updateExecution = (executionId, updates) => {
+    const previousExecution =
+      run?.executions.find((execution) => execution.id === executionId) ||
+      (selectedExecutionSnapshot?.id === executionId
+        ? selectedExecutionSnapshot
+        : null);
+    const previousRevision = previousExecution?.revision_number;
+    if (previousExecution) {
+      const completedBefore = Boolean(previousExecution.completed_at);
+      const completedAfter = Boolean(
+        updates.completed_at === undefined
+          ? previousExecution.completed_at
+          : updates.completed_at,
+      );
+      setCompletionOverrides((current) => {
+        const next = new Map(current);
+        const baseline = next.get(executionId)?.baseline ?? completedBefore;
+        if (baseline === completedAfter) {
+          next.delete(executionId);
+        } else {
+          next.set(executionId, {
+            baseline,
+            completed: completedAfter,
+          });
+        }
+        return next;
+      });
+    }
     setRun((currentRun) =>
       currentRun
         ? {
@@ -2548,6 +3258,17 @@ function RunExecutionsPage({ currentUser }) {
         : currentRun,
     );
     setRunAnalyticsRetryKey((current) => current + 1);
+    void refreshExecutionRows(
+      [executionId],
+      {
+        revisionOverrides:
+          previousRevision === undefined
+            ? {}
+            : { [executionId]: previousRevision },
+        bypassBackoff: true,
+        queueIfBusy: true,
+      },
+    );
   };
 
   const assignExecutionsToUser = async (
@@ -2563,9 +3284,10 @@ function RunExecutionsPage({ currentUser }) {
         return (
           execution &&
           !run?.done_at &&
-          !execution.started_at &&
           !execution.completed_at &&
-          execution.valid
+          execution.valid &&
+          !execution.running &&
+          (!execution.started_at || Boolean(run?.started_at))
         );
       })),
     ];
@@ -2574,6 +3296,18 @@ function RunExecutionsPage({ currentUser }) {
     }
     setExecutionActionBusy(true);
     setExecutionActionError('');
+    const previousRevisions = Object.fromEntries(
+      eligibleExecutionIds
+        .map((executionId) => {
+          const execution = executions.find(
+            (item) => item.id === executionId,
+          );
+          return execution
+            ? [executionId, execution.revision_number]
+            : null;
+        })
+        .filter(Boolean),
+    );
     try {
       const responses = await api.post('/executions/assign', {
         execution_ids: eligibleExecutionIds,
@@ -2616,6 +3350,11 @@ function RunExecutionsPage({ currentUser }) {
         eligibleExecutionIds.forEach((id) => next.delete(id));
         return next;
       });
+      void refreshExecutionRows(eligibleExecutionIds, {
+        revisionOverrides: previousRevisions,
+        bypassBackoff: true,
+        queueIfBusy: true,
+      });
     } catch (requestError) {
       setExecutionActionError(
         requestError.message || 'Unable to assign executions.',
@@ -2627,14 +3366,16 @@ function RunExecutionsPage({ currentUser }) {
 
   const downloadSelectedExecutions = async () => {
     const executionIds = [...selectedExecutionIds];
-    if (executionExportBusy || executionIds.length === 0) {
+    if (executionExportBusy) {
       return;
     }
     setExecutionExportBusy(true);
     setExecutionExportError('');
     try {
       const csvFile = await api.postBlob('/executions/export/csv', {
-        execution_ids: executionIds,
+        ...(executionIds.length > 0
+          ? { execution_ids: executionIds }
+          : { run_id: run.id }),
       });
       const objectUrl = URL.createObjectURL(csvFile);
       const downloadLink = document.createElement('a');
@@ -2685,11 +3426,12 @@ function RunExecutionsPage({ currentUser }) {
     (executionId) => {
       const execution = executions.find((item) => item.id === executionId);
       return (
-        execution &&
         !run?.done_at &&
-        !execution.started_at &&
-        !execution.completed_at &&
-        execution.valid
+        (!execution ||
+          (!execution.completed_at &&
+            execution.valid &&
+            !execution.running &&
+            (!execution.started_at || Boolean(run?.started_at))))
       );
     },
   );
@@ -2712,10 +3454,18 @@ function RunExecutionsPage({ currentUser }) {
     });
   };
 
-  const setAllExecutionsSelected = (selected) => {
-    setSelectedExecutionIds(
-      selected ? new Set(executions.map((execution) => execution.id)) : new Set(),
-    );
+  const setEnvironmentExecutionsSelected = (groupExecutions, selected) => {
+    setSelectedExecutionIds((current) => {
+      const next = new Set(current);
+      groupExecutions.forEach((execution) => {
+        if (selected) {
+          next.add(execution.id);
+        } else {
+          next.delete(execution.id);
+        }
+      });
+      return next;
+    });
   };
 
   const startExecution = async (execution) => {
@@ -2760,6 +3510,7 @@ function RunExecutionsPage({ currentUser }) {
         next.delete(execution.id);
         return next;
       });
+      setSelectedExecutionSnapshot(execution);
       setSelectedExecutionId(execution.id);
     } catch (requestError) {
       setExecutionActionError(
@@ -2772,17 +3523,27 @@ function RunExecutionsPage({ currentUser }) {
 
   const selectedExecution = executions.find(
     (execution) => execution.id === selectedExecutionId,
-  );
+  ) || selectedExecutionSnapshot;
   const assignedToMeFilterActive =
     Boolean(currentUser?.id) &&
     selectedAssignees?.length === 1 &&
     selectedAssignees[0] === String(currentUser.id);
-  const completedExecutionCount = executions.filter(
-    (execution) => execution.completed_at,
-  ).length;
+  const totalExecutionCount = filterOptions?.total_execution_count || 0;
+  const localCompletionDelta = [...completionOverrides.values()].reduce(
+    (delta, override) =>
+      delta + Number(override.completed) - Number(override.baseline),
+    0,
+  );
+  const completedExecutionCount = Math.max(
+    0,
+    Math.min(
+      totalExecutionCount,
+      (filterOptions?.completed_execution_count || 0) + localCompletionDelta,
+    ),
+  );
   const completionPercentage =
-    executions.length > 0
-      ? Math.round((completedExecutionCount / executions.length) * 100)
+    totalExecutionCount > 0
+      ? Math.round((completedExecutionCount / totalExecutionCount) * 100)
       : 0;
   const toggleCategoryAggregations = () => {
     const shouldOpen = !categoryAggregationsOpen;
@@ -2956,13 +3717,20 @@ function RunExecutionsPage({ currentUser }) {
                   : 'Show only executions assigned to you'
               }
               disabled={!currentUser?.id}
-              onClick={() =>
-                setSelectedAssignees(
-                  assignedToMeFilterActive
-                    ? null
-                    : [String(currentUser.id)],
-                )
-              }
+              onClick={() => {
+                const nextAssignees = assignedToMeFilterActive
+                  ? null
+                  : [String(currentUser.id)];
+                setSelectedAssignees(nextAssignees);
+                applyFilters({
+                  ...draftExecutionFilters,
+                  assignee_ids:
+                    nextAssignees === null
+                      ? null
+                      : nextAssignees.map((id) => Number(id)),
+                  include_unassigned: false,
+                });
+              }}
             >
               <span className="run-execution-assignee-switch" aria-hidden="true">
                 <span />
@@ -3089,6 +3857,11 @@ function RunExecutionsPage({ currentUser }) {
           </div>
           </div>
         </header>
+        {projectError && (
+          <p className="table-message error-message" role="alert">
+            {projectError}
+          </p>
+        )}
         {!loading && run && !error && (
           <section
             className="run-execution-analytics"
@@ -3098,7 +3871,7 @@ function RunExecutionsPage({ currentUser }) {
               <div className="run-progress-line">
                 <span className="run-progress-label">RUN PROGRESS</span>
                 <strong className="run-progress-count">
-                  {completedExecutionCount}/{executions.length}
+                  {completedExecutionCount}/{totalExecutionCount}
                 </strong>
                 <div
                   className="run-execution-progress-track"
@@ -3142,23 +3915,23 @@ function RunExecutionsPage({ currentUser }) {
             </div>
 
             <div className="run-execution-category-card">
-              <div className="run-execution-analytics-heading">
-                <h3>Details</h3>
-                <button
-                  className="run-execution-category-toggle"
-                  type="button"
-                  aria-expanded={categoryAggregationsOpen}
-                  aria-controls="run-execution-category-aggregations"
-                  onClick={toggleCategoryAggregations}
-                >
+              <button
+                className="run-execution-analytics-heading run-execution-category-heading-toggle"
+                type="button"
+                aria-expanded={categoryAggregationsOpen}
+                aria-controls="run-execution-category-aggregations"
+                onClick={toggleCategoryAggregations}
+              >
+                <span className="run-execution-category-title">Details</span>
+                <span className="run-execution-category-toggle-label">
                   {categoryAggregationsOpen ? (
                     <VscChevronDown aria-hidden="true" />
                   ) : (
                     <VscChevronRight aria-hidden="true" />
                   )}
                   {categoryAggregationsOpen ? 'HIDE' : 'SHOW'}
-                </button>
-              </div>
+                </span>
+              </button>
               {categoryAggregationsOpen && (
                 <div id="run-execution-category-aggregations">
                   <h4 className="run-execution-analytics-subheading">
@@ -3396,7 +4169,7 @@ function RunExecutionsPage({ currentUser }) {
             </div>
             <div className="run-execution-condensed-progress">
               <span>
-                {completedExecutionCount}/{executions.length}
+                {completedExecutionCount}/{totalExecutionCount}
               </span>
               <div
                 className="run-execution-progress-track"
@@ -3410,23 +4183,6 @@ function RunExecutionsPage({ currentUser }) {
               </div>
               <strong>{completionPercentage}%</strong>
             </div>
-            <button
-              className="run-execution-compact-action"
-              type="button"
-              aria-expanded={categoryAggregationsOpen}
-              aria-controls="run-execution-category-aggregations"
-              aria-label={
-                categoryAggregationsOpen ? 'Hide details' : 'Show details'
-              }
-              title={categoryAggregationsOpen ? 'Hide details' : 'Show details'}
-              onClick={toggleCategoryAggregations}
-            >
-              {categoryAggregationsOpen ? (
-                <VscChevronDown aria-hidden="true" />
-              ) : (
-                <VscChevronRight aria-hidden="true" />
-              )}
-            </button>
             <button
               className="run-execution-compact-action"
               type="button"
@@ -3462,10 +4218,14 @@ function RunExecutionsPage({ currentUser }) {
           }}
         >
           <summary className="run-execution-bulk-summary">
-            <span>Selected executions</span>
-            <span className="run-execution-bulk-selection-count">
-              {selectedExecutionIds.size} execution
-              {selectedExecutionIds.size === 1 ? '' : 's'} selected
+            <span>Selected execution operations</span>
+            <span className="run-execution-bulk-toggle-label">
+              {bulkActionsOpen ? (
+                <VscChevronDown aria-hidden="true" />
+              ) : (
+                <VscChevronRight aria-hidden="true" />
+              )}
+              {bulkActionsOpen ? 'HIDE' : 'SHOW'}
             </span>
           </summary>
           <div className="run-execution-bulk-content">
@@ -3649,19 +4409,31 @@ function RunExecutionsPage({ currentUser }) {
             >
               <h3 id="run-execution-bulk-export-title">CSV export</h3>
               <p>
-                Download selected test-case details and execution data in one
-                CSV.
+                Download selected executions, or the full run when none are
+                selected.
               </p>
-              <button
-                className="technical-button technical-button-secondary run-execution-bulk-action"
-                type="button"
-                disabled={
-                  selectedExecutionIds.size === 0 || executionExportBusy
-                }
-                onClick={downloadSelectedExecutions}
-              >
-                {executionExportBusy ? 'PREPARING CSV…' : 'DOWNLOAD CSV'}
-              </button>
+              <div className="run-execution-export-action">
+                <button
+                  className="technical-button technical-button-secondary run-execution-bulk-action"
+                  type="button"
+                  disabled={executionExportBusy}
+                  aria-busy={executionExportBusy}
+                  onClick={downloadSelectedExecutions}
+                >
+                  DOWNLOAD CSV
+                </button>
+                <span
+                  className="run-execution-export-scope"
+                  aria-live="polite"
+                >
+                  {selectedExecutionIds.size > 0 ? 'Selected' : 'Everything'}
+                </span>
+                {executionExportBusy && (
+                  <span className="run-execution-export-status" role="status">
+                    Preparing…
+                  </span>
+                )}
+              </div>
               {executionExportError && (
                 <p className="run-execution-bulk-error" role="alert">
                   {executionExportError}
@@ -3674,25 +4446,23 @@ function RunExecutionsPage({ currentUser }) {
 
       {!loading && run && !error && (
         <div className="run-execution-selection-toolbar">
-          <label className="run-execution-select-all">
-            <input
-              type="checkbox"
-              aria-label="Select all executions"
-              checked={allExecutionsSelected}
-              ref={(checkbox) => {
-                if (checkbox) {
-                  checkbox.indeterminate = someExecutionsSelected;
-                }
-              }}
-              onChange={(event) =>
-                setAllExecutionsSelected(event.target.checked)
-              }
-            />
-            <span>Select all executions</span>
-          </label>
-          <span className="run-execution-bulk-selection-count">
-            {selectedExecutionIds.size} of {executions.length} selected
+          <span className="run-execution-bulk-selection-count" aria-live="polite">
+            {selectedExecutionIds.size}{' '}
+            {selectedExecutionIds.size === 1 ? 'execution' : 'executions'}{' '}
+            selected
           </span>
+          {selectedExecutionIds.size > 0 && (
+            <button
+              className="run-execution-clear-selection"
+              type="button"
+              title="Clear selection"
+              aria-label="Clear selection"
+              onClick={() => setSelectedExecutionIds(new Set())}
+            >
+              <VscClose aria-hidden="true" />
+              <span>Clear</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -3768,53 +4538,124 @@ function RunExecutionsPage({ currentUser }) {
                   </button>
                 </div>
               </div>
-              <ExecutionSlicer
-                label="ASSIGNEES"
-                options={assigneeOptions}
-                selectedValues={selectedAssignees}
-                onChange={setSelectedAssignees}
-                search={assigneeSearch}
-                onSearchChange={setAssigneeSearch}
-                searchResult={assigneeRegex}
-              />
-              <ExecutionSlicer
-                label="ENVIRONMENTS"
-                options={environmentOptions}
-                selectedValues={selectedEnvironments}
-                onChange={setSelectedEnvironments}
-                search={environmentSearch}
-                onSearchChange={setEnvironmentSearch}
-                searchResult={environmentRegex}
-                matches={(option, expression) =>
-                  option.environment === undefined
-                    ? expression.test(option.label)
-                    : environmentSearchMatches(option.environment, expression)
-                }
-              />
-              <ExecutionSlicer
-                label="TEST SUITES"
-                options={suiteOptions}
-                selectedValues={selectedSuites}
-                onChange={setSelectedSuites}
-                search={suiteSearch}
-                onSearchChange={setSuiteSearch}
-                searchResult={suiteRegex}
-              />
-              <ExecutionSlicer
-                label="CATEGORIES"
-                options={categoryOptions}
-                selectedValues={selectedCategories}
-                onChange={setSelectedCategories}
-                search={categorySearch}
-                onSearchChange={setCategorySearch}
-                searchResult={categoryRegex}
-              />
-              <ExecutionRegexFilter
-                label="TEST CASES"
-                value={testCaseSearch}
-                onChange={setTestCaseSearch}
-                result={testCaseRegex}
-              />
+              <div className="run-execution-filter-content">
+                {filterOptionsError && (
+                  <div className="table-message error-message" role="alert">
+                    <span>{filterOptionsError}</span>
+                    <button
+                      className="technical-button technical-button-secondary"
+                      type="button"
+                      onClick={() => void refreshFilterOptions()}
+                    >
+                      RETRY
+                    </button>
+                  </div>
+                )}
+                <fieldset className="run-execution-state-filters">
+                  <legend>EXECUTION STATE</legend>
+                  <div className="run-execution-state-slider">
+                    <input
+                      type="range"
+                      min="0"
+                      max={EXECUTION_STATE_OPTIONS.length - 1}
+                      step="1"
+                      value={EXECUTION_STATE_OPTIONS.findIndex(
+                        (option) => option.value === executionStateFilter,
+                      )}
+                      aria-label="Execution state filter"
+                      aria-valuetext={
+                        EXECUTION_STATE_OPTIONS.find(
+                          (option) => option.value === executionStateFilter,
+                        )?.label
+                      }
+                      onChange={(event) =>
+                        setExecutionStateFilter(
+                          EXECUTION_STATE_OPTIONS[Number(event.target.value)]
+                            .value,
+                        )
+                      }
+                    />
+                    <div className="run-execution-state-slider-options">
+                      {EXECUTION_STATE_OPTIONS.map((option) => (
+                        <button
+                          key={option.value}
+                          type="button"
+                          aria-pressed={executionStateFilter === option.value}
+                          className="run-execution-state-slider-option"
+                          onClick={() => setExecutionStateFilter(option.value)}
+                        >
+                          <span
+                            className="run-execution-state-slider-node"
+                            aria-hidden="true"
+                          />
+                          <span className="run-execution-state-slider-label">
+                            {option.label}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </fieldset>
+                <ExecutionSlicer
+                  label="ASSIGNEES"
+                  options={assigneeOptions}
+                  selectedValues={selectedAssignees}
+                  onChange={setSelectedAssignees}
+                  search={assigneeSearch}
+                  onSearchChange={setAssigneeSearch}
+                  searchResult={assigneeRegex}
+                />
+                <ExecutionSlicer
+                  label="ENVIRONMENTS"
+                  options={environmentOptions}
+                  selectedValues={selectedEnvironments}
+                  onChange={setSelectedEnvironments}
+                  search={environmentSearch}
+                  onSearchChange={setEnvironmentSearch}
+                  searchResult={environmentRegex}
+                  matches={(option, expression) =>
+                    option.environment === undefined
+                      ? expression.test(option.label)
+                      : environmentSearchMatches(
+                          option.environment,
+                          expression,
+                        )
+                  }
+                />
+                <ExecutionSlicer
+                  label="TEST SUITES"
+                  options={suiteOptions}
+                  selectedValues={selectedSuites}
+                  onChange={setSelectedSuites}
+                  search={suiteSearch}
+                  onSearchChange={setSuiteSearch}
+                  searchResult={suiteRegex}
+                />
+                <ExecutionSlicer
+                  label="CATEGORIES"
+                  options={categoryOptions}
+                  selectedValues={selectedCategories}
+                  onChange={setSelectedCategories}
+                  search={categorySearch}
+                  onSearchChange={setCategorySearch}
+                  searchResult={categoryRegex}
+                />
+                <ExecutionTextFilter
+                  label="TEST CASES"
+                  value={testCaseSearch}
+                  onChange={setTestCaseSearch}
+                />
+              </div>
+              <div className="run-execution-filter-footer">
+                <button
+                  className="technical-button technical-button-primary"
+                  type="button"
+                  disabled={pageLoading}
+                  onClick={applyFilters}
+                >
+                  {pageLoading ? 'APPLYING…' : 'APPLY'}
+                </button>
+              </div>
             </aside>
           </div>
           {executionActionError && (
@@ -3823,53 +4664,148 @@ function RunExecutionsPage({ currentUser }) {
             </p>
           )}
 
-          {executions.length === 0 ? (
+          {executions.length === 0 && totalExecutionCount === 0 ? (
             <p className="table-message">THIS RUN HAS NO EXECUTIONS</p>
-          ) : visibleEnvironmentGroups.length === 0 ? (
+          ) : executions.length === 0 &&
+            pageSegments.every((segment) => segment.loaded) ? (
+            <p className="table-message">NO EXECUTIONS MATCH THE SELECTED FILTERS</p>
+          ) : visibleEnvironmentGroups.length === 0 &&
+            pageSegments.every((segment) => segment.loaded) ? (
             <p className="table-message">NO EXECUTIONS MATCH THE SELECTED FILTERS</p>
           ) : (
-            <div className="run-execution-environments">
-              {visibleEnvironmentGroups.map((group, index) => (
+            <div>
+              {pageError && (
+                <div className="table-message error-message" role="alert">
+                  <span>{pageError}</span>
+                  <button
+                    className="technical-button technical-button-secondary"
+                    type="button"
+                    onClick={() =>
+                      loadExecutionWindow(
+                        pageRetryState?.filters || appliedFilters,
+                        pageRetryState
+                          ? pageRetryState.cursor
+                          : nextCursor,
+                        pageRetryState?.direction || 'next',
+                        pageRetryState?.targetSegmentKey || null,
+                      )
+                    }
+                  >
+                    RETRY
+                  </button>
+                </div>
+              )}
+              {previousCursor && (
+                <div
+                  ref={previousPageSentinelRef}
+                  className="run-execution-window-sentinel"
+                  aria-hidden="true"
+                />
+              )}
+              <div
+                ref={executionListRef}
+                className="run-execution-window-pages"
+              >
+              {pageSegments.map((segment, segmentIndex) => {
+                const previousShapeKey =
+                  pageSegments
+                    .slice(0, segmentIndex)
+                    .reverse()
+                    .find((previousSegment) => previousSegment.lastShapeKey)
+                    ?.lastShapeKey ?? null;
+                return (
+                <div
+                  key={segment.key}
+                  ref={(element) => {
+                    if (element) {
+                      pageSegmentElementsRef.current.set(segment.key, element);
+                    } else {
+                      pageSegmentElementsRef.current.delete(segment.key);
+                    }
+                  }}
+                  className="run-execution-page-segment"
+                  data-segment-key={segment.key}
+                >
+                  {segment.loaded ? (
+                    <div className="run-execution-environments">
+                    {(visibleEnvironmentGroupsBySegment.get(segment.key) || []).map((group, index, groups) => {
+                      const precedingShapeKey =
+                        index > 0
+                          ? groups[index - 1].shapeKey
+                          : previousShapeKey;
+                      const groupExecutionIds = group.executions.map(
+                        (execution) => execution.id,
+                      );
+                      const selectedGroupExecutionCount =
+                        groupExecutionIds.filter((id) =>
+                          selectedExecutionIds.has(id),
+                        ).length;
+                      const allGroupExecutionsSelected =
+                        groupExecutionIds.length > 0 &&
+                        selectedGroupExecutionCount === groupExecutionIds.length;
+                      const someGroupExecutionsSelected =
+                        selectedGroupExecutionCount > 0 &&
+                        !allGroupExecutionsSelected;
+                      return (
                 <Fragment key={group.key}>
-                  {(index === 0 ||
-                    visibleEnvironmentGroups[index - 1].shapeKey !==
-                      group.shapeKey) && (
+                  {precedingShapeKey !== group.shapeKey && (
                     <div className="run-execution-shape-divider">
                       <span>{group.shapeLabel}</span>
                     </div>
                   )}
                   <section className="run-execution-environment">
-                  <button
-                    className="run-execution-environment-heading"
-                    type="button"
-                    aria-expanded={expandedEnvironments.has(group.key)}
-                    onClick={() =>
-                      toggleSetValue(setExpandedEnvironments, group.key)
-                    }
-                  >
-                    {expandedEnvironments.has(group.key) ? (
-                      <VscChevronDown aria-hidden="true" />
-                    ) : (
-                      <VscChevronRight aria-hidden="true" />
-                    )}
-                    <span className="run-execution-environment-fields">
-                      {group.fields.length > 0
-                        ? group.fields.map(([name, value]) => (
-                            <span key={name}>
-                              <b>{name}:</b> {formatEnvironmentValue(value)}
-                            </span>
-                          ))
-                        : <span>{group.label}</span>}
-                    </span>
-                    <small>
-                      {group.categories.reduce(
-                        (total, category) =>
-                          total + category.executions.length,
-                        0,
-                      )}{' '}
-                      EXECUTIONS
-                    </small>
-                  </button>
+                    <div className="run-execution-environment-header">
+                      <label className="run-execution-environment-select">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select all executions in ${group.label}`}
+                          checked={allGroupExecutionsSelected}
+                          ref={(checkbox) => {
+                            if (checkbox) {
+                              checkbox.indeterminate =
+                                someGroupExecutionsSelected;
+                            }
+                          }}
+                          onChange={(event) =>
+                            setEnvironmentExecutionsSelected(
+                              group.executions,
+                              event.target.checked,
+                            )
+                          }
+                        />
+                      </label>
+                      <button
+                        className="run-execution-environment-heading"
+                        type="button"
+                        aria-expanded={expandedEnvironments.has(group.key)}
+                        onClick={() =>
+                          toggleSetValue(setExpandedEnvironments, group.key)
+                        }
+                      >
+                        {expandedEnvironments.has(group.key) ? (
+                          <VscChevronDown aria-hidden="true" />
+                        ) : (
+                          <VscChevronRight aria-hidden="true" />
+                        )}
+                        <span className="run-execution-environment-fields">
+                          {group.fields.length > 0
+                            ? group.fields.map(([name, value]) => (
+                                <span key={name}>
+                                  <b>{name}:</b> {formatEnvironmentValue(value)}
+                                </span>
+                              ))
+                            : <span>{group.label}</span>}
+                        </span>
+                        <small>
+                          {group.categories.reduce(
+                            (total, category) =>
+                              total + category.executions.length,
+                            0,
+                          )}{' '}
+                          EXECUTIONS
+                        </small>
+                      </button>
+                    </div>
                   {expandedEnvironments.has(group.key) && (
                     <div className="run-execution-environment-content">
                       {group.categories.map((category) => (
@@ -3906,8 +4842,11 @@ function RunExecutionsPage({ currentUser }) {
                                   const canAssign =
                                     Boolean(currentUser?.id) &&
                                     !run.done_at &&
-                                    !execution.started_at &&
-                                    execution.valid;
+                                    !execution.completed_at &&
+                                    execution.valid &&
+                                    !execution.running &&
+                                    (!execution.started_at ||
+                                      Boolean(run.started_at));
                                   const assignedToMe =
                                     Boolean(currentUser?.id) &&
                                     execution.assigned_to === currentUser.id;
@@ -3929,6 +4868,7 @@ function RunExecutionsPage({ currentUser }) {
                                         ) {
                                           return;
                                         }
+                                        setSelectedExecutionSnapshot(execution);
                                         setSelectedExecutionId(execution.id);
                                       }}
                                     >
@@ -3946,9 +4886,10 @@ function RunExecutionsPage({ currentUser }) {
                                         <button
                                           className="run-execution-case-link"
                                           type="button"
-                                          onClick={() =>
-                                            setSelectedExecutionId(execution.id)
-                                          }
+                                          onClick={() => {
+                                            setSelectedExecutionSnapshot(execution);
+                                            setSelectedExecutionId(execution.id);
+                                          }}
                                         >
                                           {caseName}
                                         </button>
@@ -3977,6 +4918,7 @@ function RunExecutionsPage({ currentUser }) {
                                               INVALIDATED
                                             </span>
                                           ) : execution.started_at ? (
+                                            <Fragment>
                                               <span
                                                 className="run-execution-running"
                                                 title={execution.state || (execution.running ? 'Running' : 'Stopped')}
@@ -3986,6 +4928,22 @@ function RunExecutionsPage({ currentUser }) {
                                                   {execution.state || 'STATE UNKNOWN'}
                                                 </span>
                                               </span>
+                                              {canAssign && !assignedToMe && (
+                                                <button
+                                                  className="technical-button technical-button-secondary run-execution-row-action"
+                                                  type="button"
+                                                  aria-label={`Reassign execution ${execution.id} to me`}
+                                                  title="Assign this paused execution to me"
+                                                  disabled={executionActionBusy}
+                                                  onClick={() =>
+                                                    assignExecutionsToUser([execution.id])
+                                                  }
+                                                >
+                                                  <VscAccount aria-hidden="true" />
+                                                  REASSIGN TO ME
+                                                </button>
+                                              )}
+                                            </Fragment>
                                           ) : !run.done_at && (
                                             assignedToMe ? (
                                               <button
@@ -4019,7 +4977,7 @@ function RunExecutionsPage({ currentUser }) {
                                               </button>
                                             )
                                           )}
-                                        </div>
+                                          </div>
                                       </td>
                                     </tr>
                                   );
@@ -4033,7 +4991,32 @@ function RunExecutionsPage({ currentUser }) {
                   )}
                   </section>
                 </Fragment>
-              ))}
+                      );
+                    })}
+                    </div>
+                  ) : (
+                    <div
+                      className="run-execution-page-placeholder"
+                      data-page-placeholder="true"
+                      data-segment-key={segment.key}
+                      style={{ height: `${segment.height}px` }}
+                      aria-hidden="true"
+                    />
+                  )}
+                </div>
+                );
+              })}
+              <div
+                ref={pageSentinelRef}
+                className="run-execution-window-sentinel"
+                aria-hidden="true"
+              />
+              {pageLoading && (
+                <p className="table-message" role="status">
+                  LOADING EXECUTIONS…
+                </p>
+              )}
+            </div>
             </div>
           )}
         </>
@@ -4044,7 +5027,10 @@ function RunExecutionsPage({ currentUser }) {
           run={run}
           execution={selectedExecution}
           currentUser={currentUser}
-          onClose={() => setSelectedExecutionId(null)}
+          onClose={() => {
+            setSelectedExecutionId(null);
+            setSelectedExecutionSnapshot(null);
+          }}
           onExecutionUpdated={updateExecution}
         />
       )}

@@ -34,15 +34,15 @@ whether that rewrite improved latency.
 | `/test-suites/query` | 82.53 (256.40; 32) | Builds a nested response by reading suites, categories, case tips, and all versions for the returned cases ([service](../app/backend/services/test_catalog/test_suites.py)). | No immediate change indicated. If large suites dominate, consider loading version history on demand rather than in every suite response. |
 | `/executions/get` | 99.60 (350.24; 80) | A multi-join execution lookup with a latest-revision subquery, followed by visible-version and status reads ([service](../app/backend/services/test_execution/executions.py)). | Profile the SQL and response construction before changing it; the current average alone does not identify a specific wasteful step. |
 | `/users/query` | 192.80 (1,653.48; 10) | The endpoint is a paginated OR-filtered user query; the maximum is a large outlier for this small sample ([service](../app/backend/services/identity/user.py)). | No query rewrite justified yet. Add query/pool timing if this tail latency is reproducible, then inspect the actual filter and query plan. |
-| `/analytics/runs/{run_id}/categories/query` | 244.95 (657.58; 116) | The SQL CTE/window query reads revision history, derives active intervals, filters completion dates, and aggregates statuses/categories in PostgreSQL ([service](../app/backend/services/test_execution/analytics.py)). | Python no longer groups each revision history. Measure query plans and database execution time on representative runs before considering a maintained aggregate/read model. |
-| `/runs/query` | 420.73 (1,824.53; 169) | The run list is paginated, but each returned run expands to all its executions and nested test-case versions/statuses; execution detail is not separately paginated in this response ([service](../app/backend/services/test_execution/runs.py)). | Highest-priority improvement: offer a bounded or summary-only run-list response and fetch execution details separately or with explicit pagination. Check frontend usage before changing the default response contract. |
-| `/analytics/runs/{run_id}/environments/query` | 474.70 (752.40; 26) | The SQL CTE/window query derives timing from revisions and groups latest JSONB environments/statuses in PostgreSQL ([service](../app/backend/services/test_execution/analytics.py)). | Highest recorded average, but the timing sample predates the SQL aggregation rewrite. Re-measure first; inspect query plans before considering indexes or a read model. |
+| `/analytics/runs/{run_id}/categories/query` | 244.95 (657.58; 116) | SQLAlchemy Core CTE/window expressions read revision history, derive active intervals, filter completion dates, and aggregate statuses/categories in PostgreSQL ([service](../app/backend/services/test_execution/analytics.py)). | Python now assembles grouped rows into the response models. Measure query plans and database execution time on representative runs before considering a maintained aggregate/read model. |
+| `/runs/query` (pre-split) | 420.73 (1,824.53; 169) | Before the API split, each paginated run expanded to all executions and nested test-case versions/statuses; execution detail was not separately paginated ([service](../app/backend/services/test_execution/runs.py)). | This measurement predates the split. `/runs/query` now returns summaries; measure it alongside `/runs/with-executions/query` to quantify the improvement. |
+| `/analytics/runs/{run_id}/environments/query` | 474.70 (752.40; 26) | SQLAlchemy Core CTE/window expressions derive timing from revisions and group latest JSONB environments/statuses in PostgreSQL ([service](../app/backend/services/test_execution/analytics.py)). | Highest recorded average, but the timing sample predates the SQLAlchemy/Core and Python response-assembly refactor. Re-measure first; inspect query plans before considering indexes or a read model. |
 | `/auth/login` | 559.05 (1,054.40; 15) | Password verification uses bcrypt, followed by session creation and commit ([service](../app/backend/services/identity/authentication.py), [password hasher](../app/utils/security/password.py)). Bcrypt's deliberate CPU cost is likely the main normal-path work. | No speed-up recommended without a security review of the password-hashing cost. Investigate the 14 ms minimum separately: it may represent an early rejection path rather than successful bcrypt verification. |
 
 ## Priorities
 
-1. Review `/runs/query` response fan-out and consider an explicitly bounded
-   list/detail split.
+1. Measure the summary and full run-with-executions endpoints at representative
+   run sizes to quantify the API split.
 2. Re-measure the two run analytics paths at representative run sizes after
    the SQL aggregation rewrite; inspect query plans before changing the
    database design.
@@ -51,3 +51,84 @@ whether that rewrite improved latency.
    handlers.
 
 For the remaining routes, the supplied averages do not justify a code change.
+
+## Run query API split
+
+The API split is implemented. `POST /runs/query` returns summaries for project
+lists and the add-to-run flow, while
+`POST /runs/with-executions/query` returns latest execution state, visible
+test-case version details, and statuses for the execution page.
+
+### API contracts
+
+- `POST /runs/with-executions/query` uses explicit `RunWithExecutions`
+  request, service request, response, and service method names.
+- `POST /runs/query` returns run identity,
+  project, name, creation, and lifecycle fields; do not load executions,
+  revisions, test-case versions, or statuses.
+- Both routes share run filtering and preserve filter semantics, pagination,
+  platform permission gates, and project-scoped visibility checks.
+- `POST /runs/{run_id}/start` returns a run summary; it no longer loads
+  execution details solely to return them to the project list.
+- Keep the successful list-response convention, including for single-run
+  queries and start mutations.
+
+### Frontend migration
+
+| Caller | Required data | Endpoint |
+|---|---|---|
+| `RunExecutionsPage` | Run summary, whole-run filter options/counts, and an initial compact execution window | `/runs/query`, `/runs/{run_id}/execution-filters/query`, `/runs/{run_id}/executions/query` |
+| `ProjectRunsPage` | Run name, timestamps, and lifecycle state | `/runs/query` |
+| `CreateRunPage` add-to-run flow | Run project, name, and closed state | `/runs/query` |
+| `ProjectRunsPage` start action | Updated run lifecycle state | Summary response from `/runs/{run_id}/start` |
+| `RunExecutionsPage` scrolling | Adjacent complete environment groups matching the applied filters | `/runs/{run_id}/executions/query` |
+| `RunExecutionsPage` active-window synchronization | Visibility recheck and changed compact rows only | `/runs/{run_id}/executions/refresh` |
+| Execution wizard | Full detail for one selected execution | `/executions/get` |
+
+The dashboard links from its analytics response directly to a run and does
+not query `/runs/query`; it requires no endpoint migration.
+
+### Measurement follow-up
+
+The supplied `/runs/query` aggregate is from before this contract change and
+must not be treated as the new summary endpoint's latency. Capture request
+timings and response sizes for both endpoints on runs with few and many
+executions. The summary response size and query work should remain independent
+of nested execution details.
+
+### Compatibility and acceptance criteria
+
+This changes the existing `/runs/query` response shape. Before release, check
+for API consumers outside this repository; if any exist, coordinate their
+migration or provide a deprecation window. Within this application, all
+consumers have been migrated together.
+
+The code paths now use the intended contracts: run lists and the add-to-run
+flow use summaries, the execution page requests full nested data, start
+actions update lifecycle state using a summary response, and both query
+endpoints share access filtering and pagination. Runtime behavior and latency
+still need validation against representative data.
+
+## Execution page query/window refactor
+
+The execution page now uses a compact paged query rather than
+`/runs/with-executions/query`. Filter options and run-wide progress counts are
+queried separately; applied row filters are evaluated server-side. The first
+page targets 75 rows but does not split an environment group. The browser
+retains the active window, fetches adjacent groups with cursors, and polls
+only the retained IDs for visibility and revision changes. Wizard details
+continue to load on demand from `/executions/get`. Timing analytics load in
+the background after the initial page; environment analytics wait until the
+Details panel is opened.
+
+The original aggregate for `/runs/query` predates both the summary/detail API
+split and this execution-page refactor. It cannot establish current latency
+or component attribution. Measure options, first-page, and refresh payload
+sizes and request durations separately on representative small and large
+runs. Also capture browser time-to-first-row, filter readiness, render time,
+database query/pool time, and request-logger load. In particular, verify
+scroll anchoring and the cost of grouping/filter-option aggregation before
+choosing a production refresh interval.
+
+Implementation details and remaining acceptance checks are tracked in the
+[execution page refactor plan](./execution_page_performance_refactor_plan.md).

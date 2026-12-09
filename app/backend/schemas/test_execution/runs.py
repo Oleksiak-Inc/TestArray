@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import UploadFile
 from pydantic import (
@@ -12,7 +12,6 @@ from pydantic import (
     model_validator,
 )
 
-from app.backend.library.execution_states import ExecutionState
 from app.backend.schemas.test_catalog.statuses import StatusResponse
 from app.backend.schemas.common import PaginationQueryParams
 from app.backend.schemas.test_catalog.test_case_versions import (
@@ -121,19 +120,28 @@ class ExecutionGetManyServiceRequest(BaseModel):
 class ExecutionCSVExportRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    execution_ids: list[int] = Field(min_length=1)
+    execution_ids: list[int] | None = Field(default=None, min_length=1)
+    run_id: int | None = Field(default=None, gt=0)
 
     @field_validator("execution_ids")
     @classmethod
     def require_unique_positive_execution_ids(
         cls,
-        value: list[int],
-    ) -> list[int]:
+        value: list[int] | None,
+    ) -> list[int] | None:
+        if value is None:
+            return value
         if any(execution_id <= 0 for execution_id in value):
             raise ValueError("Execution IDs must be positive.")
         if len(set(value)) != len(value):
             raise ValueError("Execution IDs must be unique.")
         return value
+
+    @model_validator(mode="after")
+    def require_export_target(self) -> "ExecutionCSVExportRequest":
+        if (self.execution_ids is None) == (self.run_id is None):
+            raise ValueError("Provide either execution_ids or run_id.")
+        return self
 
 
 class ExecutionStartServiceRequest(BaseModel):
@@ -146,20 +154,6 @@ class ExecutionStartServiceRequest(BaseModel):
 class ExecutionPauseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    state: str = Field(
-        default=ExecutionState.PAUSED,
-        min_length=1,
-        max_length=255,
-    )
-
-    @field_validator("state")
-    @classmethod
-    def require_non_whitespace_state(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("Execution state must not be empty.")
-        return value
-
 
 class ExecutionPauseServiceRequest(ExecutionPauseRequest):
     execution_id: int
@@ -167,11 +161,7 @@ class ExecutionPauseServiceRequest(ExecutionPauseRequest):
 
 
 class ExecutionResumeRequest(ExecutionPauseRequest):
-    state: str = Field(
-        default=ExecutionState.IN_PROGRESS,
-        min_length=1,
-        max_length=255,
-    )
+    pass
 
 
 class ExecutionResumeServiceRequest(ExecutionResumeRequest):
@@ -332,6 +322,180 @@ class RunQueryServiceRequest(RunQueryRequest):
     user_id: int
 
 
+class RunWithExecutionsQueryRequest(RunQueryRequest):
+    pass
+
+
+class RunWithExecutionsQueryServiceRequest(RunWithExecutionsQueryRequest):
+    user_id: int
+
+
+class ExecutionPageFilters(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    environment_group_ids: list[str] | None = Field(default=None, max_length=500)
+    suite_ids: list[int] | None = Field(default=None, max_length=500)
+    category_ids: list[int] | None = Field(default=None, max_length=500)
+    assignee_ids: list[int] | None = Field(default=None, max_length=500)
+    include_unassigned: bool = False
+    test_case_search: str = Field(default="", max_length=255)
+    execution_state: Literal[
+        "done",
+        "all",
+        "not_done",
+        "ready",
+        "running",
+    ] | None = None
+    only_running_or_ready: bool = False
+    hide_completed: bool = False
+
+    @field_validator("suite_ids", "category_ids", "assignee_ids")
+    @classmethod
+    def validate_positive_unique_ids(
+        cls,
+        value: list[int] | None,
+    ) -> list[int] | None:
+        if value is not None and (
+            any(item <= 0 for item in value) or len(value) != len(set(value))
+        ):
+            raise ValueError("Filter IDs must be positive and unique.")
+        return value
+
+    @field_validator("environment_group_ids")
+    @classmethod
+    def validate_environment_group_ids(
+        cls,
+        value: list[str] | None,
+    ) -> list[str] | None:
+        if value is not None and len(value) != len(set(value)):
+            raise ValueError("Environment group IDs must be unique.")
+        return value
+
+
+class ExecutionFilterOptionsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ExecutionFilterOptionsServiceRequest(ExecutionFilterOptionsRequest):
+    run_id: int
+    user_id: int
+
+
+class ExecutionEnvironmentOption(BaseModel):
+    group_id: str
+    environment_shape_id: int | None
+    environment_shape: dict[str, Any] | None
+    environment: dict[str, Any] | None
+    label: str
+    execution_count: int
+
+
+class ExecutionSuiteOption(BaseModel):
+    id: int
+    name: str
+
+
+class ExecutionCategoryOption(BaseModel):
+    id: int
+    name: str
+    suite_id: int
+
+
+class ExecutionAssigneeOption(BaseModel):
+    id: int | None
+    label: str
+    email: str | None
+
+
+class ExecutionFilterOptionsResponse(BaseModel):
+    run_id: int
+    total_execution_count: int
+    completed_execution_count: int
+    environments: list[ExecutionEnvironmentOption]
+    suites: list[ExecutionSuiteOption]
+    categories: list[ExecutionCategoryOption]
+    assignees: list[ExecutionAssigneeOption]
+
+
+class ExecutionPageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    filters: ExecutionPageFilters = Field(default_factory=ExecutionPageFilters)
+    target_size: int = Field(default=75, ge=1, le=200)
+    cursor: str | None = Field(default=None, max_length=4096)
+
+
+class ExecutionPageServiceRequest(ExecutionPageRequest):
+    run_id: int
+    user_id: int
+
+
+class CompactExecutionTestCaseVersion(BaseModel):
+    id: int
+    test_case_id: int
+    name: str | None
+    suite_id: int
+    category_id: int
+    category_name: str
+    test_suite_name: str
+    environment_shape_id: int | None
+    environment_shape: dict[str, Any] | None
+
+
+class CompactExecutionResponse(BaseModel):
+    id: int
+    run_id: int
+    test_case_version_id: int
+    environment_group_id: str
+    test_suite_name: str
+    environment: dict[str, Any] | None
+    assigned_to: int | None
+    assigned_to_first_name: str | None
+    assigned_to_last_name: str | None
+    assigned_to_email: str | None
+    valid: bool
+    started_at: datetime | None
+    completed_at: datetime | None
+    running: bool
+    state: str
+    revision_number: int
+    test_case_version: CompactExecutionTestCaseVersion
+
+
+class ExecutionPageResponse(BaseModel):
+    run_id: int
+    executions: list[CompactExecutionResponse]
+    next_cursor: str | None
+    previous_cursor: str | None
+    has_next: bool
+    has_previous: bool
+
+
+class ExecutionRefreshRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revisions: dict[int, int] = Field(min_length=1, max_length=200)
+
+    @field_validator("revisions")
+    @classmethod
+    def validate_revision_map(cls, value: dict[int, int]) -> dict[int, int]:
+        if any(execution_id <= 0 for execution_id in value):
+            raise ValueError("Execution IDs must be positive.")
+        if any(revision_number < 0 for revision_number in value.values()):
+            raise ValueError("Revision numbers cannot be negative.")
+        return value
+
+
+class ExecutionRefreshServiceRequest(ExecutionRefreshRequest):
+    run_id: int
+    user_id: int
+
+
+class ExecutionRefreshResponse(BaseModel):
+    visible_execution_ids: list[int]
+    executions: list[CompactExecutionResponse]
+
+
 class RunTestCaseVersionResponse(TestCaseVersionResponse):
     category_id: int
     category_name: str
@@ -375,6 +539,9 @@ class RunResponse(BaseModel):
     started_by: int | None
     done_at: datetime | None
     done_by: int | None
+
+
+class RunWithExecutionsResponse(RunResponse):
     executions: list[ExecutionReadResponse]
 
 

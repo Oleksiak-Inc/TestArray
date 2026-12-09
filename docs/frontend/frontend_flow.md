@@ -356,23 +356,52 @@ group, so the resulting execution count is the sum of those combinations.
 
 ## Run and execution flow
 
-The run execution page at `/runs/:runId` loads the accessible run through
-`POST /runs/query`. Executions are grouped and alphabetically sorted by their
-environment display name, then grouped by category. Test-case names display
-their suite name beside them. A filter toggle opens a pane hidden by default;
+The run execution page at `/runs/:runId` loads a run summary from
+`POST /runs/query`, whole-run filter options/counts from
+`POST /runs/{run_id}/execution-filters/query`, and an initial target of 75
+compact executions from `POST /runs/{run_id}/executions/query`. The backend
+keeps environment groups whole, so one large group can exceed that target.
+Subsequent and previous groups are requested with keyset cursors as the user
+scrolls. New page data is appended/prepended before the user reaches the
+loaded edge. Distant page rows are evicted from memory only after scrolling
+well past them; a measured-height placeholder preserves their vertical space,
+and approaching a placeholder streams that page back in before it enters the
+viewport. This works in both scroll directions. Resizing the execution list,
+including folding or unfolding an environment, rechecks the paging threshold
+so more rows are fetched when the shorter list leaves the viewport near an
+edge. The wizard still loads the full execution through
+`POST /executions/get` when opened. Test-case names display their suite name
+beside them. A filter toggle opens a pane hidden by default;
 the pane overlays the page rather than resizing or shifting the content. It
 contains assignee, environment, suite, and category slicers, in that order. Each has a
 regular-expression search field, an all-items checkbox, and individual record
-checkboxes; environment search still matches across all environment values.
-Test cases have a regular-expression search field without a checkbox list.
-Slicer selections combine with the regex filters to narrow the displayed
-executions. The run query returns assignee names and suite names with visible
-version data, so the page does not need per-execution lookups for those labels.
-Slicer options remain listed when the other slicers exclude them; unavailable
-options are dimmed rather than removed.
+checkboxes; regex searches narrow only their option lists. Execution state is
+a five-position control: done only, all (default), not done, ready for the
+signed-in user, or running. Test-case name has a literal substring row filter.
+Editing selections changes draft state; **Apply** sends them to the backend
+from a fixed pane footer, and **Clear** applies the unfiltered query.
+Slicer options come from whole-run metadata and are not dimmed based on other
+draft selections. Run-wide progress counts do not depend on the loaded window.
+The page has no page-wide select-all control. Each environment frame has a
+checkbox to select its executions; selected IDs remain selected while that
+frame's row data is held in an off-screen placeholder and are restored when
+the segment is loaded again. The selected count includes unloaded selections;
+**Clear selection** removes all selected IDs. CSV export uses the current
+selection when non-empty and exports every accessible execution in the current
+run when nothing is selected.
+The run execution-read API returns the linked test-case-version content and
+suite/category labels under `TEST_EXECUTION_READ` and project-scoped
+execution-read permission. A separate `TEST_CATALOG_READ` grant is not
+required to read content attached to an accessible execution; it remains
+required to browse the wider catalog through catalog endpoints.
 The run heading also has a sliding assignee-filter toggle. Its search and
 selection are shared with the assignee slicer in the side pane, so either
-control updates the same filter.
+control updates the same draft filter; pressing **Apply** commits it.
+Visible rows are periodically revalidated through the targeted refresh API,
+which updates changed revisions and removes executions that are no longer
+visible. Hidden tabs suspend polling. Analytics breakdowns are lazy-loaded
+when **Details** is opened, while the timing summary loads in the background
+after the initial rows.
 The run back link, run/project summary, and bulk-assignment toolbar remain in
 a sticky header below the application header. The filter toggle sits on the
 left edge of the right-side pane and moves with it. When the viewport is too
@@ -401,9 +430,15 @@ the status set and environment mutability/schema. An unstarted execution can
 be assigned to the viewer from its row, or selected executions can be assigned
 in bulk using the same `POST /executions/assign` contract, which always takes
 an `execution_ids` list (including a one-item list). The assignment API checks
-that every selected execution is accessible, valid, unstarted, in an open run,
-and that the assignee belongs to every selected run's project. Assignment is
-locked after start.
+that every selected execution is accessible, valid, incomplete, not running,
+and in an open run; started executions must also be in a started run. The
+assignee must belong to every selected run's project. Assignment is available
+before start and while paused, but locked while running. Paused executions can
+be reassigned in the detail dialog, by the row-level `REASSIGN TO ME` action,
+or in bulk. An unassigned paused execution must be assigned before it can
+resume, and only the current assignee can resume it. See the
+[execution assignee handoff refactor](../refactor_execution_assignee_handoff.md)
+for the rationale and implementation record.
 The run and execution-read responses carry the test suite name directly from
 the case-to-category-to-suite relationship, so the suite remains available
 even when the version details are not visible to the caller.
@@ -419,9 +454,10 @@ frontend controls. Invalidated executions remain read-only.
 
 - A created run can be started by a user with setup permission.
 - An open run can be populated with additional executions.
-- An execution can be assigned only before it starts; an assignee must belong
-  to the run's project.
+- An execution can be assigned before it starts or while paused, but not while
+  running; an assignee must belong to the run's project.
 - Starting an execution requires it to already be assigned to the caller.
+- Resuming a paused execution requires it to be assigned to the caller.
 - A run must be started before an execution can be started.
 - A started, valid execution in an open run can be updated or have an
   attachment uploaded.
