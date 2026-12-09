@@ -523,9 +523,6 @@ function TestCaseRowsTable({
     if (!value || (!value.includes('\t') && !value.includes('\n'))) {
       return;
     }
-    if (columns[columnIndex] === 'steps' && !value.includes('\t')) {
-      return;
-    }
     event.preventDefault();
     const { rows: nextRows, changedCells } = nextPastedRows(
       value,
