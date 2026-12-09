@@ -15,7 +15,8 @@ RUN pip install --no-cache-dir -r /workspace/app/requirements.txt
 COPY alembic.ini /workspace/alembic.ini
 COPY app /workspace/app
 
-RUN useradd --create-home --uid 10001 appuser
+RUN chmod -R a+rX /workspace/app \
+    && useradd --create-home --uid 10001 appuser
 USER appuser
 
 EXPOSE 8001

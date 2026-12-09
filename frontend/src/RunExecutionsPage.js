@@ -1726,9 +1726,13 @@ function RunExecutionsPage({ currentUser }) {
   const [headerScreenshotBusy, setHeaderScreenshotBusy] = useState(false);
   const [headerScreenshotButtonFlash, setHeaderScreenshotButtonFlash] =
     useState(false);
-  const [headerScreenshotCopied, setHeaderScreenshotCopied] = useState(false);
+  const [headerScreenshotResult, setHeaderScreenshotResult] = useState('');
   const [headerScreenshotError, setHeaderScreenshotError] = useState('');
   const [headerScreenshotFlashKey, setHeaderScreenshotFlashKey] = useState(0);
+  const canCopyHeaderScreenshot =
+    window.isSecureContext &&
+    typeof navigator.clipboard?.write === 'function' &&
+    typeof ClipboardItem !== 'undefined';
   const runHeaderRef = useRef(null);
   const runHeaderSlotRef = useRef(null);
   const runHeaderElementRef = useRef(null);
@@ -1845,15 +1849,15 @@ function RunExecutionsPage({ currentUser }) {
   }, [pageSegments]);
 
   useEffect(() => {
-    if (!headerScreenshotCopied) {
+    if (!headerScreenshotResult) {
       return undefined;
     }
     const timeoutId = window.setTimeout(
-      () => setHeaderScreenshotCopied(false),
+      () => setHeaderScreenshotResult(''),
       5000,
     );
     return () => window.clearTimeout(timeoutId);
-  }, [headerScreenshotCopied]);
+  }, [headerScreenshotResult]);
 
   useEffect(() => {
     if (!headerScreenshotButtonFlash) {
@@ -3555,20 +3559,10 @@ function RunExecutionsPage({ currentUser }) {
       setHeaderScreenshotError('The execution header is not available.');
       return;
     }
-    if (
-      typeof navigator.clipboard?.write !== 'function' ||
-      typeof ClipboardItem === 'undefined'
-    ) {
-      setHeaderScreenshotError(
-        'This browser does not support copying images to the clipboard.',
-      );
-      return;
-    }
-
     const screenshotStartedAt = Date.now();
     setHeaderScreenshotBusy(true);
     setHeaderScreenshotButtonFlash(true);
-    setHeaderScreenshotCopied(false);
+    setHeaderScreenshotResult('');
     setHeaderScreenshotError('');
     try {
       const canvas = await html2canvas(header, {
@@ -3590,9 +3584,28 @@ function RunExecutionsPage({ currentUser }) {
           }
         }, 'image/png');
       });
-      await navigator.clipboard.write([
-        new ClipboardItem({ 'image/png': image }),
-      ]);
+      let result = 'downloaded';
+      if (canCopyHeaderScreenshot) {
+        try {
+          await navigator.clipboard.write([
+            new ClipboardItem({ 'image/png': image }),
+          ]);
+          result = 'copied';
+        } catch {
+          result = 'downloaded';
+        }
+      }
+      if (result === 'downloaded') {
+        const objectUrl = URL.createObjectURL(image);
+        const downloadLink = document.createElement('a');
+        downloadLink.href = objectUrl;
+        downloadLink.download = `run-${run?.id || 'header'}-header.png`;
+        downloadLink.style.display = 'none';
+        document.body.append(downloadLink);
+        downloadLink.click();
+        downloadLink.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      }
       const remainingButtonFlashTime =
         1000 - (Date.now() - screenshotStartedAt);
       if (remainingButtonFlashTime > 0) {
@@ -3600,7 +3613,7 @@ function RunExecutionsPage({ currentUser }) {
           window.setTimeout(resolve, remainingButtonFlashTime),
         );
       }
-      setHeaderScreenshotCopied(true);
+      setHeaderScreenshotResult(result);
       setHeaderScreenshotFlashKey((current) => current + 1);
     } catch (screenshotError) {
       const message =
@@ -3680,17 +3693,32 @@ function RunExecutionsPage({ currentUser }) {
                 aria-label={
                   headerScreenshotBusy
                     ? 'Creating header screenshot'
-                    : 'Copy header screenshot to clipboard'
+                    : headerScreenshotResult === 'copied'
+                      ? 'Header screenshot copied to clipboard'
+                      : headerScreenshotResult === 'downloaded'
+                        ? 'Header screenshot downloaded'
+                        : canCopyHeaderScreenshot
+                          ? 'Copy header screenshot to clipboard'
+                          : 'Download header screenshot'
+                }
+                title={
+                  canCopyHeaderScreenshot
+                    ? 'Copy header screenshot to clipboard'
+                    : 'Download header screenshot as PNG'
                 }
                 disabled={headerScreenshotBusy}
                 onClick={copyHeaderScreenshot}
               >
                 <VscDeviceCamera aria-hidden="true" />
-                {headerScreenshotCopied && (
+                {headerScreenshotResult && (
                   <span
                     className="run-execution-copy-header-success"
                     role="status"
-                    aria-label="Copied to clipboard"
+                    aria-label={
+                      headerScreenshotResult === 'copied'
+                        ? 'Copied to clipboard'
+                        : 'Screenshot downloaded'
+                    }
                   >
                     <VscCheck aria-hidden="true" />
                   </span>
@@ -4651,7 +4679,7 @@ function RunExecutionsPage({ currentUser }) {
                   className="technical-button technical-button-primary"
                   type="button"
                   disabled={pageLoading}
-                  onClick={applyFilters}
+                  onClick={() => applyFilters()}
                 >
                   {pageLoading ? 'APPLYING…' : 'APPLY'}
                 </button>

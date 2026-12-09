@@ -16,6 +16,8 @@ COPY alembic.ini /workspace/alembic.ini
 COPY app /workspace/app
 
 RUN mkdir -p /data/uploads \
+    && chmod -R a+rX /workspace/app \
+    && chmod 644 /workspace/alembic.ini \
     && useradd --create-home --uid 10001 appuser \
     && chown -R appuser:appuser /data/uploads
 
