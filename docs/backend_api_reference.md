@@ -8,9 +8,11 @@ validation constraints, and generated schemas:
 - OpenAPI JSON: `/<API_V1_STR>/openapi.json`
 
 In the default Compose configuration, `API_V1_STR=/api/v1` and the backend is
-published at `http://localhost:8002`, so the docs are at
-`http://localhost:8002/api/v1/docs`. The request logger is a separate internal
-service and is not published to the host.
+published at `http://localhost:8002` by default, so the docs are at
+`http://localhost:8002/api/v1/docs` (the host port is configurable with
+`BACKEND_PORT`). The frontend also proxies the API under its own origin at
+`/api/`. The request logger is a separate internal service and is not
+published to the host.
 
 ## Conventions
 

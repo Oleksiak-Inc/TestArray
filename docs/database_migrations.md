@@ -23,9 +23,10 @@ and that recreating the initial migration is planned separately. Therefore:
   migration/release procedure or a model-to-database drift guarantee.
 
 The migration `env.py` imports the SQLAlchemy metadata for Alembic support
-and obtains its connection URL from application settings. The default URL
-placeholder in `alembic.ini` is replaced at runtime by
-`DATABASE_URL` from [`app/utils/config.py`](../app/utils/config.py).
+and obtains its connection URL from application settings. If `DATABASE_URL`
+is not explicitly set, the application safely constructs it from the
+PostgreSQL connection fields in [`app/utils/config.py`](../app/utils/config.py).
+The default URL placeholder in `alembic.ini` is replaced at runtime.
 
 ## Checked-in migration chain
 

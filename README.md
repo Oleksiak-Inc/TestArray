@@ -57,19 +57,23 @@ cp .env.example .env
 Edit `.env` and replace the placeholder values for `POSTGRES_PASSWORD`,
 `REQUEST_LOGGER_TOKEN`, and `SUPERUSER_PASSWORD` with distinct values. For
 example, generate a random value with `openssl rand -hex 32`. The logger token
-is passed to the backend and logger automatically. Compose reads this root
-`.env` file to substitute variables in `compose.yaml`; the other container
-settings are defined there, so `.env.example` is not meant to list every
-application setting. It is separate from the backend's `.env.development`
-file used for running the backend directly. Do not copy
-`.env.development.example` for this Compose workflow. Keep `.env` private and
-do not commit it.
+is passed to the backend and logger automatically. The root `.env` is the
+single configuration file for this Compose stack; `.env.example` documents its
+application settings and host ports. Container-network addresses and internal
+ports remain fixed so services can communicate consistently. Keep `.env`
+private and do not commit it.
 
-The template also sets the published backend port and upload directory. Change
-`BACKEND_PORT` if port 8002 is already in use, and set `UPLOADS_HOST_DIR` if
-you want attachment files stored outside the default `./uploads` directory.
-The first-human-admin bootstrap token is optional; configure it when you are
-ready to perform that one-time setup.
+`FRONTEND_PORT` and `BACKEND_PORT` configure the host ports (defaults 3000 and
+8002). If a host port is already in use, Compose reports the conflict; set an
+available port in `.env` and restart. Ports are not selected randomly, so the
+application address remains predictable. For a server deployment, set
+`FRONTEND_ORIGINS` to the actual browser origin, such as
+`https://testarray.example.com`; the default localhost origins follow
+`FRONTEND_PORT`. Set `SECURE_COOKIES=true` when serving the app over HTTPS.
+
+Set `UPLOADS_HOST_DIR` if you want attachment files stored outside the default
+`./uploads` directory. The first-human-admin bootstrap token is optional;
+configure it when you are ready to perform that one-time setup.
 
 For a first human platform administrator, generate a one-time
 `FIRST_ADMIN_BOOTSTRAP_TOKEN` (at least 32 characters) and provide it through
@@ -88,12 +92,11 @@ docker compose up --build
 ```
 
 Open the frontend at <http://localhost:3000> and the backend API docs at
-<http://localhost:8002/api/v1/docs>. The backend is published on host port
-8002 by default to avoid conflicts with an existing local API on port 8000;
-override `BACKEND_PORT` if needed. The frontend proxies API calls to the
-backend, while the backend sends each request event to the internal logger
-service. PostgreSQL and the logger are not published to the host. Database data
-is preserved in a named volume. Uploaded attachments are stored on the host,
+<http://localhost:8002/api/v1/docs> (use the host ports configured in `.env`
+if you changed the defaults). The frontend proxies API calls to the backend,
+while the backend sends each request event to the internal logger service.
+PostgreSQL and the logger are not published to the host. Database data is
+preserved in a named volume. Uploaded attachments are stored on the host,
 outside the containers: set `UPLOADS_HOST_DIR` in the root `.env` file to the
 desired host directory, for example:
 
@@ -115,12 +118,15 @@ To stop the stack, press Ctrl+C. To stop it in the background, use
 `docker compose down --volumes` removes the database volume, but does not
 remove host-stored uploads.
 
-Backend configuration is defined in [config.py](app/utils/config.py). For
-manual non-container development, copy
+Backend configuration is defined in [config.py](app/utils/config.py). The
+backend enforces `MAX_FILE_SIZE` while streaming uploads. The frontend proxy
+derives its request-body allowance from that same setting, so there is no
+separate upload-size value to keep in sync. For manual non-container
+development, copy
 [.env.development.example](.env.development.example) to `.env.development`,
 replace its placeholder credentials, and run the [backend](app/run.py) and
-[logger](app/logger_service.py) as separate processes. This file configures
-those processes; it is not the Compose root `.env` file.
+[logger](app/logger_service.py) as separate processes. That direct-run workflow
+uses a separate environment file and is not the Compose setup described above.
 
 The application lifespan seeds permission catalogs, project roles, platform
 groups, and configured platform users. Database migrations are managed with
@@ -130,10 +136,10 @@ workflow is described in
 [Platform administration design](docs/platform_administration_design.md).
 
 To add the sample users, projects, catalog, and execution records to a local
-development database after applying migrations, run:
+Compose database after applying migrations, run:
 
 ```sh
-ENVIRONMENT=development python -m app.backend.bootstrap.demo_data
+docker compose exec backend python -m app.backend.bootstrap.demo_data
 ```
 
 The seed is additive and idempotent. It does not remove existing records. It

@@ -9,10 +9,11 @@ recommendation.
 
 Before starting Compose, copy the root [`.env.example`](../.env.example) to
 `.env` and replace its credential placeholders with unique random values.
-Compose reads `.env` for `${VARIABLE}` substitutions in `compose.yaml`. This
-is different from `.env.development`, which the backend loads when run
-directly; `.env.development.example` is the template for that non-container
-workflow. Do not commit the populated `.env` file.
+Compose reads `.env` for substitutions and passes the configured application
+values into the backend and logger. This is different from `.env.development`,
+which the backend loads when run directly; `.env.development.example` is the
+template for that separate, non-container workflow. Do not commit the populated
+`.env` file.
 
 From the repository root:
 
@@ -29,9 +30,12 @@ URLs are:
 - Frontend: <http://localhost:3000>
 - Backend OpenAPI docs: <http://localhost:8002/api/v1/docs>
 
-The backend is mapped to host port 8002 by default; `BACKEND_PORT` can change
-that mapping. PostgreSQL and the logger are internal-only in the supplied
-Compose configuration.
+`FRONTEND_PORT` and `BACKEND_PORT` set the host ports (3000 and 8002 by
+default). If a port is occupied, Compose reports a bind error; select another
+host port in `.env` and restart. Compose does not choose random host ports.
+Internal service ports and names are fixed for container-to-container traffic.
+PostgreSQL and the logger are internal-only in the supplied Compose
+configuration.
 
 Stop with Ctrl+C or `docker compose down`; the named database volume and
 host-stored uploads are retained. `docker compose down --volumes` removes
@@ -56,16 +60,17 @@ recreates migration, logger, backend, and frontend services. These scripts use
 
 ## Configuration sources
 
-The backend loads `.env.development` when `ENVIRONMENT=development`, or
-`.env.<ENVIRONMENT>` otherwise. Existing process environment variables take
-precedence over values loaded from the file. Docker Compose also reads the root `.env` file for `${VARIABLE}`
-interpolation. The root [`.env.example`](../.env.example) templates this
-Compose configuration. The repository's `.env.development.example` is instead
-a template for direct local backend and logger processes.
+When run directly, the backend loads `.env.development` when
+`ENVIRONMENT=development`, or `.env.<ENVIRONMENT>` otherwise. Existing process
+environment variables take precedence over values loaded from the file. For
+Compose, the root `.env` and [`.env.example`](../.env.example) are the single
+configuration source; Compose maps its values into the containers. Internal
+addresses (`database`, `logger`) and their container ports are fixed by the
+Compose network and should not be set to laptop-side `localhost` values.
 
 The `Settings` model in [`app/utils/config.py`](../app/utils/config.py)
-defines application settings. Compose maps additional host-side variables
-into the container settings:
+defines application settings. Compose supplies the fixed internal service
+addresses and maps configurable root `.env` values into the containers:
 
 | Variable | Required by app | Current Compose default / use |
 |---|---:|---|
@@ -78,17 +83,17 @@ into the container settings:
 | `POSTGRES_DB` | Yes | `testarray` in Compose; also a Compose interpolation variable. |
 | `POSTGRES_USER` | Yes | `testarray` in Compose; also a Compose interpolation variable. |
 | `POSTGRES_PASSWORD` | Yes | `testarray-local-only` in Compose. Replace outside isolated local development. |
-| `DATABASE_URL` | Required for database connectivity (the settings field is optional) | Compose constructs a PostgreSQL SQLAlchemy URL; the engine and Alembic use this URL. For direct runs, configure a valid URL explicitly. |
-| `FRONTEND_ORIGINS` | Yes | `http://localhost:3000,http://127.0.0.1:3000`; credentialed CORS allowlist. |
-| `SECURE_COOKIES` | No | `false` in local Compose; enable HTTPS-secure cookies behind a TLS deployment. |
+| `DATABASE_URL` | No | Compose leaves this unset; the application safely builds a PostgreSQL URL from the `POSTGRES_*` fields. Direct runs or tests can set it explicitly when needed (for example, for SQLite). |
+| `FRONTEND_ORIGINS` | No | Localhost origins using `FRONTEND_PORT` by default; set to the actual browser origin(s) for a domain/TLS deployment. |
+| `SECURE_COOKIES` | No | `false` locally; set `true` when the app is served over HTTPS. |
 | `ACCESS_TOKEN_EXPIRE_SECONDS` | No | `43200` seconds (12 hours); session-cookie maximum age. |
-| `REQUEST_LOGGER_URL` | No | `http://logger:8001` in Compose; use `http://localhost:8001` for the supplied local example. |
-| `REQUEST_LOGGER_TOKEN` | Required for backend/logger | `local-docker-logger-token` in Compose. Configure the same secret for both services; replace the local default in any shared deployment. |
+| `REQUEST_LOGGER_URL` | No | Fixed to `http://logger:8001` in Compose; direct-run processes use their own environment file. |
+| `REQUEST_LOGGER_TOKEN` | Required for backend/logger | Configure the same secret for both services; replace the example value outside isolated local development. |
 | `REQUEST_LOGGER_TIMEOUT_SECONDS` | No | `3`; positive request-event delivery timeout. |
 | `REQUEST_LOGGER_RETRIES` | No | `2`; bounded retry count, allowed range 0–5. |
-| `UPLOAD_DIR` | Yes | `/data/uploads` in Compose; persistent file destination inside the backend container. |
-| `CHUNK_SIZE` | Yes | `1048576` bytes in Compose. |
-| `MAX_FILE_SIZE` | Yes | `107374182400` bytes (100 GiB) in Compose. |
+| `UPLOAD_DIR` | Yes | Fixed to `/data/uploads` inside the backend container; host location is configured by `UPLOADS_HOST_DIR`. |
+| `CHUNK_SIZE` | Yes | `1048576` bytes by default. |
+| `MAX_FILE_SIZE` | Yes | `107374182400` bytes (100 GiB) by default; enforced by the backend while streaming file uploads. |
 | `ALLOWED_FILE_EXTENSIONS` | No | Code default allowlist: `.txt`, `.pdf`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.csv`, `.json`, `.xml`; changing it is not documented as an operator configuration. |
 | `SUPERUSER_LOGIN` | Yes | `admin@example.test` in Compose; configured system account identity. |
 | `SUPERUSER_PASSWORD` | Yes | `local-only-change-me` in Compose; replace outside isolated local development. |
@@ -98,14 +103,21 @@ Compose also accepts these host-side variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `FRONTEND_PORT` | `3000` | Host port mapped to frontend container port 80. |
 | `BACKEND_PORT` | `8002` | Host port mapped to backend container port 8000. |
 | `UPLOADS_HOST_DIR` | `./uploads` | Host directory mounted at `UPLOAD_DIR` (`/data/uploads` in Compose). |
 | `UPLOADS_UID`, `UPLOADS_GID` | `1000`, `1000` | Backend container user/group IDs for writing the upload mount. |
 
-The Compose file includes local-only credentials to make first startup
-convenient. Set strong, unique deployment secrets, a correct
+The Compose file includes local-only credential defaults to make first startup
+convenient. Set strong, unique deployment secrets, the actual
 `FRONTEND_ORIGINS`, and secure-cookie behavior before exposing the service.
-Protect `.env` files and secret stores; do not commit real credentials.
+The browser-facing frontend and host-published backend ports are separate from
+fixed internal service ports. The frontend proxies API requests to the backend
+on the Compose network, so changing `FRONTEND_PORT` does not require changing
+the upstream address. Nginx derives its request-body limit from `MAX_FILE_SIZE`
+with 1 MiB reserved for multipart framing; the backend enforces the exact file
+size while streaming uploads. Protect `.env` files and secret stores; do not
+commit real credentials.
 
 ## Startup seed and first administrator
 

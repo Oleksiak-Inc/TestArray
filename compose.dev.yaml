@@ -38,7 +38,7 @@ services:
       HOST: 0.0.0.0
       BROWSER: "none"
     ports:
-      - "3000:3000"
+      - "${FRONTEND_PORT:-3000}:3000"
     volumes:
       - ./frontend/src:/frontend/src
       - ./frontend/public:/frontend/public

@@ -2,7 +2,7 @@ from sqlalchemy import create_engine
 from app.utils.config import settings
 from sqlalchemy.engine import make_url
 
-database_url = str(settings.DATABASE_URL)
+database_url = settings.sqlalchemy_database_url
 url = make_url(database_url)
 engine_kwargs = {"future": True}
 if url.drivername.startswith("sqlite"):

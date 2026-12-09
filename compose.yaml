@@ -22,24 +22,24 @@ services:
       dockerfile: app/Dockerfile.backend
     environment: &backend-environment
       ENVIRONMENT: docker
-      API_V1_STR: /api/v1
+      API_V1_STR: ${API_V1_STR:-/api/v1}
+      ACCESS_TOKEN_EXPIRE_SECONDS: ${ACCESS_TOKEN_EXPIRE_SECONDS:-43200}
       SERVER_HOST: 0.0.0.0
-      SERVER_PORT: 8002
+      SERVER_PORT: 8000
       POSTGRES_SERVER: database
       POSTGRES_PORT: 5432
       POSTGRES_DB: ${POSTGRES_DB:-testarray}
       POSTGRES_USER: ${POSTGRES_USER:-testarray}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-testarray-local-only}
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-testarray}:${POSTGRES_PASSWORD:-testarray-local-only}@database:5432/${POSTGRES_DB:-testarray}
-      FRONTEND_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
-      SECURE_COOKIES: "false"
+      FRONTEND_ORIGINS: ${FRONTEND_ORIGINS:-http://localhost:${FRONTEND_PORT:-3000},http://127.0.0.1:${FRONTEND_PORT:-3000}}
+      SECURE_COOKIES: ${SECURE_COOKIES:-false}
       REQUEST_LOGGER_TOKEN: ${REQUEST_LOGGER_TOKEN:-local-docker-logger-token}
-      REQUEST_LOGGER_URL: http://logger:8003
-      REQUEST_LOGGER_TIMEOUT_SECONDS: 3
-      REQUEST_LOGGER_RETRIES: 2
+      REQUEST_LOGGER_URL: http://logger:8001
+      REQUEST_LOGGER_TIMEOUT_SECONDS: ${REQUEST_LOGGER_TIMEOUT_SECONDS:-3}
+      REQUEST_LOGGER_RETRIES: ${REQUEST_LOGGER_RETRIES:-2}
       UPLOAD_DIR: /data/uploads
-      CHUNK_SIZE: 1048576
-      MAX_FILE_SIZE: 107374182400
+      CHUNK_SIZE: ${CHUNK_SIZE:-1048576}
+      MAX_FILE_SIZE: ${MAX_FILE_SIZE:-107374182400}
       SUPERUSER_LOGIN: ${SUPERUSER_LOGIN:-admin@example.test}
       SUPERUSER_PASSWORD: ${SUPERUSER_PASSWORD:-local-only-change-me}
     depends_on:
@@ -64,7 +64,7 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=2)"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"
       interval: 5s
       timeout: 3s
       retries: 10
@@ -75,7 +75,7 @@ services:
       - --host
       - 0.0.0.0
       - --port
-      - "8003"
+      - "8001"
     restart: unless-stopped
 
   backend:
@@ -94,7 +94,7 @@ services:
       logger:
         condition: service_healthy
     ports:
-      - "${BACKEND_PORT:-8004}:8002"
+      - "${BACKEND_PORT:-8002}:8000"
     volumes:
       - "${UPLOADS_HOST_DIR:-./uploads}:/data/uploads"
     healthcheck:
@@ -102,7 +102,7 @@ services:
         - CMD
         - python
         - -c
-        - "import socket; socket.create_connection(('127.0.0.1', 8002), timeout=2).close()"
+        - "import socket; socket.create_connection(('127.0.0.1', 8000), timeout=2).close()"
       interval: 5s
       timeout: 3s
       retries: 10
@@ -113,18 +113,20 @@ services:
       - --host
       - 0.0.0.0
       - --port
-      - "8002"
+      - "8000"
     restart: unless-stopped
 
   frontend:
     build:
       context: .
       dockerfile: frontend/Dockerfile
+    environment:
+      MAX_FILE_SIZE: ${MAX_FILE_SIZE:-107374182400}
     depends_on:
       backend:
         condition: service_healthy
     ports:
-      - "3000:80"
+      - "${FRONTEND_PORT:-3000}:80"
     healthcheck:
       test:
         - CMD

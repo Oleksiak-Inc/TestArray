@@ -32,7 +32,7 @@ target_metadata = Base.metadata
 
 config.set_main_option(
     "sqlalchemy.url",
-    str(settings.DATABASE_URL)
+    settings.sqlalchemy_database_url.replace("%", "%%")
 )
 
 def run_migrations_offline() -> None:

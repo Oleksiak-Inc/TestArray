@@ -5,6 +5,7 @@ from typing import Optional
 from dotenv import load_dotenv
 from pydantic import AnyUrl, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -35,7 +36,7 @@ class Settings(BaseSettings):
     SERVER_PORT: int
 
     POSTGRES_SERVER: str
-    POSTGRES_PORT: str
+    POSTGRES_PORT: int
     POSTGRES_DB: str
     POSTGRES_USER: str
     POSTGRES_PASSWORD: str
@@ -70,6 +71,19 @@ class Settings(BaseSettings):
     SUPERUSER_LOGIN: str
     SUPERUSER_PASSWORD: str
     FIRST_ADMIN_BOOTSTRAP_TOKEN: str | None = Field(default=None, repr=False)
+
+    @property
+    def sqlalchemy_database_url(self) -> str:
+        if self.DATABASE_URL is not None:
+            return str(self.DATABASE_URL)
+        return URL.create(
+            drivername="postgresql+psycopg2",
+            username=self.POSTGRES_USER,
+            password=self.POSTGRES_PASSWORD,
+            host=self.POSTGRES_SERVER,
+            port=self.POSTGRES_PORT,
+            database=self.POSTGRES_DB,
+        ).render_as_string(hide_password=False)
 
     @field_validator("UPLOAD_DIR")
     @classmethod
