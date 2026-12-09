@@ -58,9 +58,12 @@ Edit `.env` and replace the placeholder values for `POSTGRES_PASSWORD`,
 `REQUEST_LOGGER_TOKEN`, and `SUPERUSER_PASSWORD` with distinct values. For
 example, generate a random value with `openssl rand -hex 32`. The logger token
 is passed to the backend and logger automatically. Compose reads this root
-`.env` file to substitute variables in `compose.yaml`; it is separate from
-the backend's `.env.development` file used for running the backend directly.
-Keep `.env` private and do not commit it.
+`.env` file to substitute variables in `compose.yaml`; the other container
+settings are defined there, so `.env.example` is not meant to list every
+application setting. It is separate from the backend's `.env.development`
+file used for running the backend directly. Do not copy
+`.env.development.example` for this Compose workflow. Keep `.env` private and
+do not commit it.
 
 The template also sets the published backend port and upload directory. Change
 `BACKEND_PORT` if port 8002 is already in use, and set `UPLOADS_HOST_DIR` if
