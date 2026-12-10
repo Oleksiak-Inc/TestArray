@@ -620,7 +620,7 @@ function TestSuiteWorkspacePage() {
   }
 
   return (
-    <main className="catalog-page suite-workspace-page">
+    <main className={`catalog-page suite-workspace-page${draftRows.length ? ' suite-workspace-page-with-drafts' : ''}`}>
       <button
         className="project-form-back"
         type="button"
@@ -722,6 +722,7 @@ function TestSuiteWorkspacePage() {
             {suite.categories.flatMap((category) => {
               const cases = casesByCategory.get(category.id) || [];
               if (!cases.length) {
+                if (draftRows.length > 0) return [];
                 return (
                   <tr className="suite-workspace-existing" key={`empty-${category.id}`}>
                     <td />
@@ -964,57 +965,64 @@ function TestSuiteWorkspacePage() {
                 >
                   Add test cases <VscAdd aria-hidden="true" />
                 </button>
-                {draftRows.length > 0 && (
-                  <div className="suite-workspace-draft-actions">
-                    <span>{draftRows.length} unsaved row{draftRows.length === 1 ? '' : 's'}</span>
-                    {missingCategoryNames.length > 0 && (
-                      <button
-                        className="technical-button technical-button-secondary"
-                        type="button"
-                        onClick={() => {
-                          setCategoryDialogInitialNames(missingCategoryNames);
-                          setShowCategoryDialog(true);
-                        }}
-                      >
-                        {missingCategoryNames.length} {missingCategoryNames.length === 1
-                          ? "CATEGORY DOESN'T EXIST"
-                          : "CATEGORIES DON'T EXIST"} - REVIEW
-                      </button>
-                    )}
-                    <button
-                      className="technical-button technical-button-secondary"
-                      type="button"
-                      disabled={saving}
-                      onClick={() => {
-                        setDraftRows([]);
-                        setRowErrors({});
-                        setDetailedEditor(null);
-                        setSaveError('');
-                        setSaveProgress('');
-                      }}
-                    >
-                      DISCARD DRAFTS
-                    </button>
-                    <button
-                      className="technical-button"
-                      type="button"
-                      disabled={
-                        saving ||
-                        optionsLoading ||
-                        Boolean(optionsError) ||
-                        detailedEditor?.mode === 'draft'
-                      }
-                      onClick={saveDraftRows}
-                    >
-                      {saving ? 'SAVING...' : 'SAVE TEST CASES'}
-                    </button>
-                  </div>
-                )}
               </td>
             </tr>
           </tbody>
         </table>
       </div>
+
+      {draftRows.length > 0 && (
+        <div className="suite-workspace-draft-footer">
+          <div
+            className="suite-workspace-draft-actions"
+            role="region"
+            aria-label="Save draft test cases"
+          >
+            <span>{draftRows.length} unsaved row{draftRows.length === 1 ? '' : 's'}</span>
+            {missingCategoryNames.length > 0 && (
+              <button
+                className="technical-button technical-button-secondary"
+                type="button"
+                onClick={() => {
+                  setCategoryDialogInitialNames(missingCategoryNames);
+                  setShowCategoryDialog(true);
+                }}
+              >
+                {missingCategoryNames.length} {missingCategoryNames.length === 1
+                  ? "CATEGORY DOESN'T EXIST"
+                  : "CATEGORIES DON'T EXIST"} - REVIEW
+              </button>
+            )}
+            <button
+              className="technical-button technical-button-secondary"
+              type="button"
+              disabled={saving}
+              onClick={() => {
+                setDraftRows([]);
+                setRowErrors({});
+                setDetailedEditor(null);
+                setSaveError('');
+                setSaveProgress('');
+              }}
+            >
+              DISCARD DRAFTS
+            </button>
+            <button
+              className="technical-button"
+              type="button"
+              disabled={
+                saving ||
+                optionsLoading ||
+                Boolean(optionsError) ||
+                detailedEditor?.mode === 'draft'
+              }
+              onClick={saveDraftRows}
+            >
+              {saving ? 'SAVING...' : 'SAVE TEST CASES'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {detailedEditor && (
         <div className="catalog-dialog-backdrop suite-steps-backdrop">

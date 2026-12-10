@@ -547,10 +547,12 @@ The suite workspace has one spreadsheet-style table with columns for name,
 category, description, steps, expected result, status set, and environment
 shape. Existing cases use their latest version (`tip_version`) and appear as
 muted, read-only rows by default. Empty categories remain represented in the
-table. If draft rows contain category names not in the suite, a count button
-opens a review dialog prefilled with those unique names and listing existing
-categories. Confirming creates all approved categories through one
-list-based `POST /categories` request. The `CATEGORIES` action opens the same
+table during normal browsing, but are temporarily hidden while draft rows are
+active so they do not break up case entry. If draft rows contain category
+names not in the suite, a count button opens a review dialog prefilled with
+those unique names and listing existing categories. Confirming creates all
+approved categories through one list-based `POST /categories` request. The
+`CATEGORIES` action opens the same
 dialog with a blank row for intentional category management. Backend
 validation and uniqueness remain authoritative.
 
@@ -576,7 +578,9 @@ Each request is processed in one transaction and returns created rows in
 request order. Successfully created batches are removed from the drafts. If a
 batch fails, that batch and later unsent rows remain editable; earlier
 successful batches remain saved. The workspace reports batch progress and
-errors and warns before leaving with unsaved drafts.
+errors. While draft rows exist, a floating save/discard bar stays fixed near
+the lower edge of the viewport, and the workspace warns before leaving with
+unsaved drafts.
 
 An explicit row action opens ordinary in-place case editing. Saving calls
 `POST /test-cases/{test_case_id}/versions` with the current `parent_version_id`

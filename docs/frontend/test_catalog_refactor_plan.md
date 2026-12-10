@@ -23,6 +23,9 @@ result; source code and backend schemas remain authoritative if they differ.
 - Missing category names are deduplicated and can be reviewed and approved
   together in the existing category dialog, which also lists categories
   already in the suite.
+- Empty-category rows remain visible during browsing but are hidden while
+  case drafts are active. A floating save/discard bar stays near the lower
+  viewport edge while drafts exist.
 - Status-set and environment-shape creation remain available from the
   workspace through the existing focused resource dialogs.
 - The structured steps editor opens in a focused dialog. Saving applies its
