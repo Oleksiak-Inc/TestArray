@@ -48,15 +48,21 @@ frontend source into development containers; Uvicorn and the React development
 server reload changes without rebuilding application images. The first run
 builds the frontend development image if it is missing. Rebuild images after
 changing Python or JavaScript dependencies (for example, run
-`sudo docker compose -f compose.yaml -f compose.dev.yaml build backend logger migration frontend-dev`).
+`docker compose -f compose.yaml -f compose.dev.yaml build backend logger migration frontend-dev`).
 Migration-file changes also require rebuilding and rerunning the migration
 service. When stopping or cleaning up this stack, include both Compose files,
-for example: `sudo docker compose -f compose.yaml -f compose.dev.yaml down`.
+for example: `docker compose -f compose.yaml -f compose.dev.yaml down`.
 
 The root `dev-fast.sh` rebuilds/reuses the regular backend and frontend images
 before starting those services. `dev-rebuild.sh` performs a no-cache build and
 recreates migration, logger, backend, and frontend services. These scripts use
-`sudo docker compose`.
+`docker compose` without `sudo`.
+
+When running from WSL with Docker Desktop, enable the distro under Docker
+Desktop's **Settings > Resources > WSL Integration**. If Compose reports that
+`docker` cannot be found in the WSL 2 distro, enable integration and restart
+Docker Desktop, then verify `docker version` shows both a client and server
+before rerunning a development script.
 
 ## Configuration sources
 

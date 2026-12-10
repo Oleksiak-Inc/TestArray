@@ -1,6 +1,6 @@
 from typing import NoReturn
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.backend.api.v1.identity.platform_authorization import has_permission
@@ -19,7 +19,7 @@ from app.backend.schemas.test_catalog.test_cases import (
     TestCaseCategoryUpdateRequest,
     TestCaseCategoryUpdateServiceRequest,
     TestCaseCreateRequest,
-    TestCaseCreateServiceRequest,
+    TestCaseCreateManyServiceRequest,
     TestCaseDeleteResponse,
     TestCaseDeleteServiceRequest,
     TestCaseForkRequest,
@@ -50,21 +50,19 @@ def raise_catalog_error(exc: Exception) -> NoReturn:
 
 @router.post("/test-cases", response_model=list[TestCaseQueryResponse])
 def create_test_case(
-    request: TestCaseCreateRequest,
+    request: list[TestCaseCreateRequest] = Body(min_length=1),
     db: Session = Depends(get_db),
     permission_check: PlatformAuthorizationResponse = Depends(
         has_permission(permission=PlatformPermission.TEST_CATALOG_WRITE)
     ),
 ) -> list[TestCaseQueryResponse]:
     try:
-        return [
-            TestCaseService(db).create(
-                TestCaseCreateServiceRequest(
-                    **request.model_dump(),
-                    user_id=permission_check.user_id,
-                )
+        return TestCaseService(db).create_many(
+            TestCaseCreateManyServiceRequest(
+                requests=request,
+                user_id=permission_check.user_id,
             )
-        ]
+        )
     except (ProjectPermissionDenied, ValueError) as exc:
         raise_catalog_error(exc)
 

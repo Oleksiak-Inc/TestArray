@@ -64,14 +64,11 @@ function CreateTestSuitePage() {
         name: name.trim(),
         project_id: projectId ? Number(projectId) : null,
       });
-      if (!response[0]?.id) {
+      if (!Array.isArray(response) || !response[0]?.id) {
         throw new Error('The API did not return the created suite.');
       }
       if (formActive.current) {
-        navigate('/test-catalog', {
-          replace: true,
-          state: { selectedSuiteId: response[0].id },
-        });
+        navigate(`/test-catalog/suites/${response[0].id}`, { replace: true });
       }
     } catch (requestError) {
       setError(requestError.message || 'Unable to create the test suite.');

@@ -32,7 +32,7 @@ function stepMarker(step, counters, markerStyles) {
   return step.indent === 1 ? '•' : '◦';
 }
 
-function serializeSteps(steps, markerStyles) {
+export function serializeSteps(steps, markerStyles) {
   const counters = [0, 0, 0];
   return steps
     .map((step) => ({ ...step, text: step.text.trim() }))
@@ -48,7 +48,7 @@ function serializeSteps(steps, markerStyles) {
     .join('\n');
 }
 
-function StepListEditor({ steps, setSteps, markerStyles, setMarkerStyles }) {
+export function StepListEditor({ steps, setSteps, markerStyles, setMarkerStyles }) {
   const nextId = useRef(steps.length + 1);
   const inputRefs = useRef(new Map());
 
@@ -1441,7 +1441,7 @@ function TestCaseCreationDialog({
     const requestSuiteId = suite.id;
     try {
       const serializedSteps = serializeSteps(steps, markerStyles);
-      const response = await api.post('/test-cases', {
+      const response = await api.post('/test-cases', [{
         category_id: category.id,
         status_set_id: Number(statusSetId),
         initial_version: {
@@ -1451,9 +1451,9 @@ function TestCaseCreationDialog({
           expected_result: expectedResult.trim() || null,
           environment_shape_id: shapeId ? Number(shapeId) : null,
         },
-      });
-      const testCase = response[0];
-      if (!testCase?.id) {
+      }]);
+      const testCase = Array.isArray(response) ? response[0] : null;
+      if (!Array.isArray(response) || response.length !== 1 || !testCase?.id) {
         throw new Error('The API did not return the created test case.');
       }
       if (!mountedRef.current || activeSuiteIdRef.current !== requestSuiteId) {

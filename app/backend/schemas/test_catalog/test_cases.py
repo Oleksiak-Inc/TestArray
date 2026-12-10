@@ -21,6 +21,11 @@ class TestCaseCreateServiceRequest(TestCaseCreateRequest):
     user_id: int
 
 
+class TestCaseCreateManyServiceRequest(BaseModel):
+    requests: list[TestCaseCreateRequest]
+    user_id: int
+
+
 class TestCaseQueryFilterParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

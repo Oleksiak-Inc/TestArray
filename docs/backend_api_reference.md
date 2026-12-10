@@ -81,7 +81,7 @@ scoped permission requirements, and visibility rules.
 | `POST /categories` | `TEST_CATALOG_WRITE` | Atomically create a non-empty list of categories. |
 | `POST /categories/query` | `TEST_CATALOG_READ` | Query categories, including empty categories in visible suites. |
 | `DELETE /categories/{category_id}` | `TEST_CATALOG_WRITE` | Delete an eligible empty category. |
-| `POST /test-cases` | `TEST_CATALOG_WRITE` | Create a case and its initial version. |
+| `POST /test-cases` | `TEST_CATALOG_WRITE` | Create a non-empty list of cases and their initial versions in one transaction; the response list follows request order. No backend list-size cap. |
 | `POST /test-cases/fork` | `TEST_CATALOG_WRITE` | Copy a selected source version into a new case. |
 | `POST /test-cases/query` | `TEST_CATALOG_READ` | Query visible cases, tips, and version histories. |
 | `POST /test-cases/{test_case_id}/category` | `TEST_CATALOG_WRITE` | Change category while case lifecycle rules permit. |

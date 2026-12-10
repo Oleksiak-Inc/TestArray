@@ -87,11 +87,16 @@ authorization for a later operation.
   suite ID/name. `DELETE /categories/{category_id}` is allowed only when
   the category contains no cases. This lifecycle allows categories to be
   created and selected before any case exists.
-- **Cases:** `POST /test-cases` creates a case under an existing visible,
-  writable category and creates its initial version atomically. Case names
-  are trimmed and cannot be empty or whitespace-only. Case queries return the
-  owning suite, category, tip and full ordered version history. Cases are not
-  linkable to multiple suites.
+- **Cases:** `POST /test-cases` accepts a non-empty list of
+  `TestCaseCreateRequest` objects. Each case is created under an existing
+  visible, writable category with its initial version. The list is processed
+  in one service/database transaction: if any item fails validation or
+  authorization, none of the cases in that request are committed. The
+  endpoint has no backend list-size cap; clients may submit smaller lists to
+  manage resource usage. Responses contain the created cases in request
+  order. Case names are trimmed and cannot be empty or whitespace-only. Case
+  queries return the owning suite, category, tip and full ordered version
+  history. Cases are not linkable to multiple suites.
 - **Case category/suite changes:** a case can change category (and thereby
   suite) only while none of its versions has an execution. Both source and
   destination suite write permissions are required. Once used, changing

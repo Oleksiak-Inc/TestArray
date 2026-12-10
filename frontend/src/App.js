@@ -25,6 +25,7 @@ import RunExecutionsPage from './RunExecutionsPage';
 import CreateRunPage from './CreateRunPage';
 import TestCatalogPage from './TestCatalogPage';
 import CreateTestSuitePage from './CreateTestSuitePage';
+import TestSuiteWorkspacePage from './TestSuiteWorkspacePage';
 import { authApi } from './api/auth';
 import {
   api,
@@ -739,6 +740,10 @@ function App() {
                 <Route
                   path="/test-catalog/create"
                   element={<CreateTestSuitePage />}
+                />
+                <Route
+                  path="/test-catalog/suites/:suiteId"
+                  element={<TestSuiteWorkspacePage />}
                 />
                 <Route path="/projects/clients" element={<ClientsPage />} />
                 <Route

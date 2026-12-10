@@ -4,6 +4,7 @@ import { VscAdd, VscChevronDown, VscClose, VscEllipsis } from 'react-icons/vsc';
 import { api } from './api/client';
 
 const PAGE_SIZE = 500;
+const TEST_CASE_CREATE_BATCH_SIZE = 25;
 
 export function parseClipboardTable(text) {
   const rows = [];
@@ -304,7 +305,7 @@ export function CategoryBulkDialog({
   );
 }
 
-function SuiteComboBox({
+export function SuiteComboBox({
   label,
   value,
   options,
@@ -747,27 +748,51 @@ export function TestCaseBulkDialog({
     setSaving(true);
     const savedIds = new Set();
     const requestErrors = {};
-    for (const { row, category, statusSet, shape } of validRows) {
+    for (
+      let offset = 0;
+      offset < validRows.length;
+      offset += TEST_CASE_CREATE_BATCH_SIZE
+    ) {
+      const batch = validRows.slice(
+        offset,
+        offset + TEST_CASE_CREATE_BATCH_SIZE,
+      );
       try {
-        const response = await api.post('/test-cases', {
-          category_id: category.id,
-          status_set_id: statusSet.id,
-          initial_version: {
-            name: row.name.trim(),
-            description: row.description.trim() || null,
-            steps: row.steps.trim() || null,
-            expected_result: row.expectedResult.trim() || null,
-            environment_shape_id: shape?.id ?? null,
-          },
-        });
-        const testCase = response[0];
-        if (!testCase?.id) {
-          throw new Error('The API did not return the created test case.');
+        const response = await api.post(
+          '/test-cases',
+          batch.map(({ row, category, statusSet, shape }) => ({
+            category_id: category.id,
+            status_set_id: statusSet.id,
+            initial_version: {
+              name: row.name.trim(),
+              description: row.description.trim() || null,
+              steps: row.steps.trim() || null,
+              expected_result: row.expectedResult.trim() || null,
+              environment_shape_id: shape?.id ?? null,
+            },
+          })),
+        );
+        if (
+          !Array.isArray(response) ||
+          response.length !== batch.length ||
+          response.some((testCase) => !testCase?.id)
+        ) {
+          throw new Error('The API did not return every created test case.');
         }
-        onCreated(testCase);
-        savedIds.add(row.id);
+
+        batch.forEach(({ row }, index) => {
+          onCreated(response[index]);
+          savedIds.add(row.id);
+        });
       } catch (error) {
-        requestErrors[row.id] = { request: error.message || 'Unable to create test case' };
+        const message =
+          typeof error?.message === 'string'
+            ? error.message
+            : 'Unable to create this batch of test cases.';
+        batch.forEach(({ row }) => {
+          requestErrors[row.id] = { request: message };
+        });
+        break;
       }
     }
     setRows((current) => current.filter((row) => !savedIds.has(row.id)));

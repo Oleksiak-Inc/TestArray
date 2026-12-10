@@ -9,6 +9,7 @@ from app.backend.schemas.test_catalog.test_case_versions import (
 )
 from app.backend.schemas.test_catalog.test_cases import (
     TestCaseCategoryUpdateServiceRequest,
+    TestCaseCreateManyServiceRequest,
     TestCaseCreateServiceRequest,
     TestCaseDeleteServiceRequest,
     TestCaseDeleteResponse,
@@ -44,74 +45,149 @@ class TestCaseService:
         self.project_permission_queries = ProjectPermissionQueries(db)
 
     def create(self, request: TestCaseCreateServiceRequest) -> TestCaseQueryResponse:
-        visible_category_ids = visible_categories_query(
-            self.db,
-            self.project_permission_queries,
-            request.user_id,
-        ).with_entities(Categories.id)
-        category = (
-            self.db.query(Categories)
-            .filter(
-                Categories.id == request.category_id,
-                Categories.id.in_(visible_category_ids),
+        return self.create_many(
+            TestCaseCreateManyServiceRequest(
+                requests=[request],
+                user_id=request.user_id,
             )
-            .with_for_update()
-            .first()
-        )
-        if category is None:
-            raise ValueError("Category does not exist or is not visible.")
-        suite = get_visible_suite(
-            self.db,
-            self.project_permission_queries,
-            category.test_suite_id,
-            request.user_id,
-        )
-        require_suite_write(suite, request.user_id, self.project_permission_queries)
-        if self.db.get(StatusSets, request.status_set_id) is None:
-            raise ValueError(f"Status set does not exist: {request.status_set_id}")
-        version_request = request.initial_version
-        if (
-            version_request.environment_shape_id is not None
-            and self.db.get(
-                EnvironmentShapes,
-                version_request.environment_shape_id,
-            )
-            is None
-        ):
-            raise ValueError(
-                "Environment shape does not exist: "
-                f"{version_request.environment_shape_id}"
-            )
+        )[0]
 
-        test_case = TestCases(category_id=category.id)
+    def create_many(
+        self,
+        request: TestCaseCreateManyServiceRequest,
+    ) -> list[TestCaseQueryResponse]:
+        if not request.requests:
+            raise ValueError("At least one test case is required.")
+
         try:
-            self.db.add(test_case)
-            self.db.flush()
-            version = TestCaseVersions(
-                test_case_id=test_case.id,
-                created_by=request.user_id,
-                status_set_id=request.status_set_id,
-                environment_shape_id=version_request.environment_shape_id,
-                name=version_request.name,
-                description=version_request.description,
-                steps=version_request.steps,
-                expected_result=version_request.expected_result,
+            visible_category_ids = visible_categories_query(
+                self.db,
+                self.project_permission_queries,
+                request.user_id,
+            ).with_entities(Categories.id)
+            requested_category_ids = {
+                item.category_id for item in request.requests
+            }
+            categories = (
+                self.db.query(Categories)
+                .filter(
+                    Categories.id.in_(requested_category_ids),
+                    Categories.id.in_(visible_category_ids),
+                )
+                .order_by(Categories.id)
+                .with_for_update()
+                .all()
             )
-            self.db.add(version)
+            categories_by_id = {category.id: category for category in categories}
+            for item in request.requests:
+                if item.category_id not in categories_by_id:
+                    raise ValueError("Category does not exist or is not visible.")
+
+            suite_ids = sorted(
+                {category.test_suite_id for category in categories}
+            )
+            suites = {
+                suite_id: get_visible_suite(
+                    self.db,
+                    self.project_permission_queries,
+                    suite_id,
+                    request.user_id,
+                )
+                for suite_id in suite_ids
+            }
+            for suite in suites.values():
+                require_suite_write(
+                    suite,
+                    request.user_id,
+                    self.project_permission_queries,
+                )
+
+            requested_status_set_ids = {
+                item.status_set_id for item in request.requests
+            }
+            existing_status_set_ids = {
+                status_set_id
+                for (status_set_id,) in self.db.query(StatusSets.id)
+                .filter(StatusSets.id.in_(requested_status_set_ids))
+                .all()
+            }
+            for item in request.requests:
+                if item.status_set_id not in existing_status_set_ids:
+                    raise ValueError(
+                        f"Status set does not exist: {item.status_set_id}"
+                    )
+
+            requested_shape_ids = {
+                item.initial_version.environment_shape_id
+                for item in request.requests
+                if item.initial_version.environment_shape_id is not None
+            }
+            existing_shape_ids = {
+                shape_id
+                for (shape_id,) in self.db.query(EnvironmentShapes.id)
+                .filter(EnvironmentShapes.id.in_(requested_shape_ids))
+                .all()
+            }
+            for item in request.requests:
+                shape_id = item.initial_version.environment_shape_id
+                if shape_id is not None and shape_id not in existing_shape_ids:
+                    raise ValueError(f"Environment shape does not exist: {shape_id}")
+
+            test_cases = [
+                TestCases(category_id=categories_by_id[item.category_id].id)
+                for item in request.requests
+            ]
+            self.db.add_all(test_cases)
+            self.db.flush()
+
+            versions = [
+                TestCaseVersions(
+                    test_case_id=test_case.id,
+                    created_by=request.user_id,
+                    status_set_id=item.status_set_id,
+                    environment_shape_id=item.initial_version.environment_shape_id,
+                    name=item.initial_version.name,
+                    description=item.initial_version.description,
+                    steps=item.initial_version.steps,
+                    expected_result=item.initial_version.expected_result,
+                )
+                for test_case, item in zip(test_cases, request.requests)
+            ]
+            self.db.add_all(versions)
+            self.db.flush()
+
+            case_ids = [test_case.id for test_case in test_cases]
+            responses_by_id: dict[int, TestCaseQueryResponse] = {}
+            for offset in range(0, len(case_ids), 500):
+                page_ids = case_ids[offset : offset + 500]
+                page = self.query(
+                    TestCaseQueryServiceRequest(
+                        queries=[
+                            TestCaseQueryFilterParams(test_case_id=case_id)
+                            for case_id in page_ids
+                        ],
+                        user_id=request.user_id,
+                        limit=len(page_ids),
+                    )
+                )
+                responses_by_id.update(
+                    {test_case.id: test_case for test_case in page}
+                )
+            responses = []
+            for case_id in case_ids:
+                response = responses_by_id.get(case_id)
+                if response is None:
+                    raise ValueError(
+                        "A created test case does not exist or is not visible."
+                    )
+                responses.append(response)
+
             self.db.commit()
         except Exception:
             self.db.rollback()
             raise
-        response = self.query(
-            TestCaseQueryServiceRequest(
-                queries=[TestCaseQueryFilterParams(test_case_id=test_case.id)],
-                user_id=request.user_id,
-                limit=1,
-            ),
-        )
-        if not response:
-            raise ValueError("Test case does not exist or is not visible.")
-        return response[0]
+
+        return responses
 
     def query(
         self,
