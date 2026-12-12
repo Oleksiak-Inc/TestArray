@@ -439,7 +439,6 @@ class CompactExecutionTestCaseVersion(BaseModel):
     category_name: str
     test_suite_name: str
     environment_shape_id: int | None
-    environment_shape: dict[str, Any] | None
 
 
 class CompactExecutionResponse(BaseModel):
@@ -474,7 +473,7 @@ class ExecutionPageResponse(BaseModel):
 class ExecutionRefreshRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    revisions: dict[int, int] = Field(min_length=1, max_length=200)
+    revisions: dict[int, int] = Field(min_length=1, max_length=225)
 
     @field_validator("revisions")
     @classmethod

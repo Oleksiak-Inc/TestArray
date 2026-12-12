@@ -44,6 +44,8 @@ const ENVIRONMENT_FIELDS_STORAGE_KEY =
   'testarray.runExecutionHiddenEnvironmentFieldsByShape';
 const LEGACY_ENVIRONMENT_FIELDS_STORAGE_KEY =
   'testarray.runExecutionHiddenEnvironmentFields';
+const MAX_EXECUTION_PAGE_SIZE = 75;
+const MIN_EXECUTION_PAGE_SIZE = 15;
 
 function readHiddenEnvironmentFields() {
   try {
@@ -108,6 +110,37 @@ function executionPageShapeBounds(executions) {
       ? environmentShapeKey(lastExecution.test_case_version)
       : null,
   };
+}
+
+function executionPageEnvironmentBounds(executions) {
+  const firstExecution = executions[0];
+  const lastExecution = executions[executions.length - 1];
+  return {
+    firstEnvironmentKey: firstExecution
+      ? environmentKey(firstExecution)
+      : null,
+    lastEnvironmentKey: lastExecution
+      ? environmentKey(lastExecution)
+      : null,
+  };
+}
+
+function calculateExecutionPageSize() {
+  const viewportHeight = window.innerHeight || 800;
+  const executionRow = document.querySelector(
+    '.run-execution-table tbody tr',
+  );
+  const measuredRowHeight =
+    executionRow?.getBoundingClientRect().height ||
+    40;
+  const visibleRows = Math.max(
+    1,
+    Math.floor(viewportHeight / measuredRowHeight),
+  );
+  return Math.min(
+    MAX_EXECUTION_PAGE_SIZE,
+    Math.max(MIN_EXECUTION_PAGE_SIZE, Math.ceil(visibleRows * 1.75)),
+  );
 }
 
 function environmentKey(execution) {
@@ -1711,7 +1744,6 @@ function RunExecutionsPage({ currentUser }) {
   const [executionStateFilter, setExecutionStateFilter] = useState('all');
   const [executionExportBusy, setExecutionExportBusy] = useState(false);
   const [executionExportError, setExecutionExportError] = useState('');
-  const [expandedEnvironments, setExpandedEnvironments] = useState(new Set());
   const [selectedExecutionId, setSelectedExecutionId] = useState(null);
   const [executionActionBusy, setExecutionActionBusy] = useState(false);
   const [executionActionError, setExecutionActionError] = useState('');
@@ -1755,83 +1787,123 @@ function RunExecutionsPage({ currentUser }) {
   const nextRefreshAllowedAtRef = useRef(0);
   const lastScrollYRef = useRef(0);
   const scrollDirectionRef = useRef('down');
+  const scrollSettledRef = useRef(true);
+  const scrollSettledTimerRef = useRef(null);
+  const activePageRequestKeyRef = useRef(null);
+  const executionPageSizeRef = useRef(MIN_EXECUTION_PAGE_SIZE);
   const pendingPrependSegmentRef = useRef(null);
   const checkPageEdgesRef = useRef(null);
   const closePreferences = useCallback(() => setPreferencesOpen(false), []);
   useClickOutside(runHeaderRef, preferencesOpen, closePreferences);
 
   useEffect(() => {
+    const handleResize = () => {
+      executionPageSizeRef.current = calculateExecutionPageSize();
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  useEffect(() => {
     const handleScroll = () => {
       const currentScrollY = window.scrollY;
+      scrollSettledRef.current = false;
+      if (scrollSettledTimerRef.current) {
+        window.clearTimeout(scrollSettledTimerRef.current);
+      }
       if (currentScrollY !== lastScrollYRef.current) {
         scrollDirectionRef.current =
           currentScrollY > lastScrollYRef.current ? 'down' : 'up';
         lastScrollYRef.current = currentScrollY;
       }
-      checkPageEdgesRef.current?.(false);
-      const segments = pageSegmentsRef.current;
-      const loadedSegments = segments.filter((segment) => segment.loaded);
-      if (loadedSegments.length <= 1) {
-        return;
-      }
-      const viewportHeight = window.innerHeight || 800;
-      const candidates = segments
-        .map((segment, index) => {
-          const element = pageSegmentElementsRef.current.get(segment.key);
-          if (!element || !segment.loaded) {
-            return null;
-          }
-          const bounds = element.getBoundingClientRect();
-          const outsideViewport =
-            scrollDirectionRef.current === 'down'
-              ? bounds.bottom < -viewportHeight * 2.5
-              : bounds.top > viewportHeight * 2.5;
-          return outsideViewport ? { segment, index, height: bounds.height } : null;
-        })
-        .filter(Boolean);
-      if (candidates.length === 0) {
-        return;
-      }
-      const removableCount = Math.min(
-        candidates.length,
-        loadedSegments.length - 1,
-      );
-      const evicted = candidates
-        .slice(
-          scrollDirectionRef.current === 'down' ? 0 : -removableCount,
-          scrollDirectionRef.current === 'down'
-            ? removableCount
-            : undefined,
-        );
-      const evictedKeys = new Set(evicted.map(({ segment }) => segment.key));
-      const evictedIds = new Set(evicted.flatMap(({ segment }) => segment.ids));
-      const heights = new Map(
-        evicted.map(({ segment, height }) => [segment.key, height]),
-      );
-      pageSegmentsRef.current = segments.map((segment) =>
-        evictedKeys.has(segment.key)
-          ? {
-              ...segment,
-              loaded: false,
-              loading: false,
-              height: heights.get(segment.key),
+      scrollSettledTimerRef.current = window.setTimeout(() => {
+        scrollSettledTimerRef.current = null;
+        scrollSettledRef.current = true;
+        checkPageEdgesRef.current?.(true);
+
+        const segments = pageSegmentsRef.current;
+        const loadedSegments = segments
+          .map((segment, index) => {
+            if (!segment.loaded) {
+              return null;
             }
-          : segment,
-      );
-      setPageSegments(pageSegmentsRef.current);
-      setRun((current) =>
-        current
-          ? {
-              ...current,
-              executions: current.executions.filter(
-                (execution) => !evictedIds.has(execution.id),
-              ),
+            const element =
+              pageSegmentElementsRef.current.get(segment.key);
+            if (!element) {
+              return null;
             }
-          : current,
-      );
+            const bounds = element.getBoundingClientRect();
+            const distance =
+              bounds.bottom < 0
+                ? -bounds.bottom
+                : bounds.top > window.innerHeight
+                  ? bounds.top - window.innerHeight
+                  : 0;
+            return { segment, index, distance };
+          })
+          .filter(Boolean)
+          .sort((left, right) => left.distance - right.distance);
+
+        if (loadedSegments.length > 3) {
+          const sortedByDocument = [...loadedSegments].sort(
+            (left, right) => left.index - right.index,
+          );
+          const closestIndexes = new Set(
+            loadedSegments
+              .slice(0, 3)
+              .map(({ index }) => index),
+          );
+          const retainedIndexes =
+            closestIndexes.size > 0
+              ? closestIndexes
+              : new Set(sortedByDocument.slice(-1).map(({ index }) => index));
+          const evictedKeys = new Set(
+            sortedByDocument
+              .filter(({ index }) => !retainedIndexes.has(index))
+              .map(({ segment }) => segment.key),
+          );
+          const evictedIds = new Set(
+            loadedSegments
+              .filter(({ segment }) => evictedKeys.has(segment.key))
+              .flatMap(({ segment }) => segment.ids),
+          );
+          pageSegmentsRef.current = segments.map((segment) =>
+            evictedKeys.has(segment.key)
+              ? {
+                  ...segment,
+                  loaded: false,
+                  loading: false,
+                  height:
+                    pageSegmentElementsRef.current
+                      .get(segment.key)
+                      ?.getBoundingClientRect().height ||
+                    segment.height ||
+                    1200,
+                }
+              : segment,
+          );
+          setPageSegments(pageSegmentsRef.current);
+          setRun((current) =>
+            current
+              ? {
+                  ...current,
+                  executions: current.executions.filter(
+                    (execution) => !evictedIds.has(execution.id),
+                  ),
+                }
+              : current,
+          );
+        }
+      }, 20);
     };
     window.addEventListener('scroll', handleScroll, { passive: true });
-    return () => window.removeEventListener('scroll', handleScroll);
+    return () => {
+      window.removeEventListener('scroll', handleScroll);
+      if (scrollSettledTimerRef.current) {
+        window.clearTimeout(scrollSettledTimerRef.current);
+        scrollSettledTimerRef.current = null;
+      }
+    };
   }, []);
 
   pageSegmentsRef.current = pageSegments;
@@ -2014,6 +2086,7 @@ function RunExecutionsPage({ currentUser }) {
     setCompletionOverrides(new Map());
     setFilterOptionsError('');
     setProjectError('');
+    executionPageSizeRef.current = calculateExecutionPageSize();
     Promise.all([
       api.post('/runs/query', {
         queries: [{ run_id: [runId] }],
@@ -2030,7 +2103,7 @@ function RunExecutionsPage({ currentUser }) {
           test_case_search: '',
           execution_state: 'all',
         },
-        target_size: 75,
+        target_size: calculateExecutionPageSize(),
         cursor: null,
       }),
     ])
@@ -2064,18 +2137,13 @@ function RunExecutionsPage({ currentUser }) {
             cursor: null,
             direction: 'reset',
             ...executionPageShapeBounds(page.executions),
+            ...executionPageEnvironmentBounds(page.executions),
+            ...executionPageEnvironmentBounds(page.executions),
             previousCursor: page.previous_cursor,
             nextCursor: page.next_cursor,
           },
         ]);
         setPageError('');
-        setExpandedEnvironments(
-          new Set(
-            selectedRun.executions.map((execution) =>
-              environmentKey(execution),
-            ),
-          ),
-        );
         api
           .post(`/runs/${runId}/execution-filters/query`, {})
           .then((response) => {
@@ -2387,31 +2455,21 @@ function RunExecutionsPage({ currentUser }) {
       }
       refreshRequestLockRef.current = true;
       try {
-        const refresh = {
-          visible_execution_ids: [],
-          executions: [],
-        };
-        for (let offset = 0; offset < knownRows.length; offset += 200) {
-          const batch = knownRows.slice(offset, offset + 200);
-          const response = await api.post(
-            `/runs/${runId}/executions/refresh`,
-            {
-              revisions: Object.fromEntries(
-                batch.map((row) => [
-                  row.id,
-                  revisionOverrides[row.id] ?? row.revision_number,
-                ]),
-              ),
-            },
-          );
-          if (!Array.isArray(response) || response.length === 0) {
-            throw new Error('The execution refresh response is invalid.');
-          }
-          refresh.visible_execution_ids.push(
-            ...response[0].visible_execution_ids,
-          );
-          refresh.executions.push(...response[0].executions);
+        const response = await api.post(
+          `/runs/${runId}/executions/refresh`,
+          {
+            revisions: Object.fromEntries(
+              knownRows.map((row) => [
+                row.id,
+                revisionOverrides[row.id] ?? row.revision_number,
+              ]),
+            ),
+          },
+        );
+        if (!Array.isArray(response) || response.length === 0) {
+          throw new Error('The execution refresh response is invalid.');
         }
+        const refresh = response[0];
         const changedRows = new Map(
           refresh.executions.map((row) => [row.id, row]),
         );
@@ -2531,19 +2589,37 @@ function RunExecutionsPage({ currentUser }) {
       return undefined;
     }
     let active = true;
+    const loadedExecutionIds = () => {
+      const ids = [];
+      const seen = new Set();
+      pageSegmentsRef.current
+        .filter((segment) => segment.loaded)
+        .forEach((segment) => {
+          segment.ids.forEach((id) => {
+            if (!seen.has(id)) {
+              seen.add(id);
+              ids.push(id);
+            }
+          });
+        });
+      return ids.slice(
+        0,
+        executionPageSizeRef.current * 3,
+      );
+    };
     const refresh = () => {
       if (
         active &&
         document.visibilityState === 'visible' &&
         !pageRequestLockRef.current
       ) {
-        void refreshExecutionRows((run.executions || []).map((row) => row.id));
+        void refreshExecutionRows(loadedExecutionIds());
       }
     };
     const handleVisibilityChange = () => {
       if (active && document.visibilityState === 'visible') {
         void refreshExecutionRows(
-          (run.executions || []).map((row) => row.id),
+          loadedExecutionIds(),
           { bypassBackoff: true },
         );
       }
@@ -2805,12 +2881,16 @@ function RunExecutionsPage({ currentUser }) {
   );
   const visibleEnvironmentGroupsBySegment = useMemo(() => {
     const groupsBySegment = new Map();
-    pageSegments.forEach((segment) => {
+    pageSegments.forEach((segment, segmentIndex) => {
       if (!segment.loaded) {
         groupsBySegment.set(segment.key, []);
         return;
       }
       const segmentExecutionIds = new Set(segment.ids);
+      const previousSegment = pageSegments
+        .slice(0, segmentIndex)
+        .reverse()
+        .find((candidate) => candidate.loaded);
       groupsBySegment.set(
         segment.key,
         visibleEnvironmentGroups
@@ -2828,6 +2908,9 @@ function RunExecutionsPage({ currentUser }) {
           .filter((group) => group.categories.length > 0)
           .map((group) => ({
             ...group,
+            continuation:
+              previousSegment?.lastEnvironmentKey === segment.firstEnvironmentKey &&
+              previousSegment.lastEnvironmentKey === group.key,
             executions: group.categories.flatMap(
               (category) => category.executions,
             ),
@@ -2912,25 +2995,24 @@ function RunExecutionsPage({ currentUser }) {
       if (!Number.isInteger(runId) || runId <= 0) {
         return;
       }
-      if (pageRequestLockRef.current || refreshRequestLockRef.current) {
-        const pendingRequest = {
-          filters,
-          cursor,
-          direction,
-          targetSegmentKey,
-        };
-        const alreadyQueued = pendingPageRequestRef.current.some(
-          (request) =>
-            request.cursor === cursor &&
-            request.direction === direction &&
-            request.targetSegmentKey === targetSegmentKey,
-        );
-        if (!alreadyQueued) {
-          pendingPageRequestRef.current.push(pendingRequest);
-        }
-        setPageLoading(true);
+      if (direction !== 'reset' && !scrollSettledRef.current) {
         return;
       }
+      if (pageRequestLockRef.current || refreshRequestLockRef.current) {
+        return;
+      }
+      const requestKey =
+        direction === 'reset'
+          ? `reset:${runId}`
+          : `${direction}:${cursor || targetSegmentKey || 'page'}`;
+      if (
+        direction !== 'reset' &&
+        activePageRequestKeyRef.current === requestKey
+      ) {
+        return;
+      }
+      activePageRequestKeyRef.current =
+        direction === 'reset' ? null : requestKey;
       pageRequestLockRef.current = true;
       setPageLoading(true);
       setPageError('');
@@ -2948,7 +3030,7 @@ function RunExecutionsPage({ currentUser }) {
           `/runs/${runId}/executions/query`,
           {
             filters,
-            target_size: 75,
+            target_size: executionPageSizeRef.current,
             cursor,
           },
         );
@@ -3000,6 +3082,7 @@ function RunExecutionsPage({ currentUser }) {
           cursor,
           direction,
           ...executionPageShapeBounds(page.executions),
+          ...executionPageEnvironmentBounds(page.executions),
           previousCursor: page.previous_cursor,
           nextCursor: page.next_cursor,
         };
@@ -3013,27 +3096,84 @@ function RunExecutionsPage({ currentUser }) {
           window.scrollTo(0, 0);
         } else if (direction === 'next') {
           setRun((current) => mergeExecutionRows(current, page.executions));
-          setPageSegments((segments) =>
-            segments.some((segment) => segment.cursor === cursor)
-              ? segments
-              : [...segments, newSegment],
-          );
+          setPageSegments((segments) => {
+            if (segments.some((segment) => segment.cursor === cursor)) {
+              return segments;
+            }
+            const extended = [...segments, newSegment];
+            const loaded = extended.filter((segment) => segment.loaded);
+            if (loaded.length <= 3) {
+              return extended;
+            }
+            const evicted = loaded[0];
+            const evictedElement =
+              pageSegmentElementsRef.current.get(evicted.key);
+            const evictedIds = new Set(evicted.ids);
+            setRun((current) =>
+              current
+                ? {
+                    ...current,
+                    executions: current.executions.filter(
+                      (execution) => !evictedIds.has(execution.id),
+                    ),
+                  }
+                : current,
+            );
+            return extended.map((segment) =>
+              segment.key === evicted.key
+                ? {
+                    ...segment,
+                    loaded: false,
+                    loading: false,
+                    height:
+                      evictedElement?.getBoundingClientRect().height ||
+                      evicted.height ||
+                      1200,
+                  }
+                : segment,
+            );
+          });
         } else if (direction === 'previous') {
           pendingPrependSegmentRef.current = newSegment.key;
           setRun((current) => mergeExecutionRows(current, page.executions));
-          setPageSegments((segments) =>
-            segments.some((segment) => segment.cursor === cursor)
-              ? segments
-              : [newSegment, ...segments],
-          );
+          setPageSegments((segments) => {
+            if (segments.some((segment) => segment.cursor === cursor)) {
+              return segments;
+            }
+            const extended = [newSegment, ...segments];
+            const loaded = extended.filter((segment) => segment.loaded);
+            if (loaded.length <= 3) {
+              return extended;
+            }
+            const evicted = loaded[loaded.length - 1];
+            const evictedElement =
+              pageSegmentElementsRef.current.get(evicted.key);
+            const evictedIds = new Set(evicted.ids);
+            setRun((current) =>
+              current
+                ? {
+                    ...current,
+                    executions: current.executions.filter(
+                      (execution) => !evictedIds.has(execution.id),
+                    ),
+                  }
+                : current,
+            );
+            return extended.map((segment) =>
+              segment.key === evicted.key
+                ? {
+                    ...segment,
+                    loaded: false,
+                    loading: false,
+                    height:
+                      evictedElement?.getBoundingClientRect().height ||
+                      evicted.height ||
+                      1200,
+                  }
+                : segment,
+            );
+          });
         }
-        setExpandedEnvironments((expanded) => {
-          const next = new Set(expanded);
-          page.executions.forEach((execution) =>
-            next.add(environmentKey(execution)),
-          );
-          return next;
-        });
       } catch (requestError) {
         if (targetSegmentKey) {
           setPageSegments((segments) =>
@@ -3052,6 +3192,12 @@ function RunExecutionsPage({ currentUser }) {
         });
         setPageError(requestError.message || 'Unable to load executions.');
       } finally {
+        if (
+          direction !== 'reset' &&
+          activePageRequestKeyRef.current === requestKey
+        ) {
+          activePageRequestKeyRef.current = null;
+        }
         pageRequestLockRef.current = false;
         setPageLoading(false);
         flushPendingPageRequestRef.current?.();
@@ -3084,13 +3230,29 @@ function RunExecutionsPage({ currentUser }) {
   );
 
   checkPageEdgesRef.current = (allowEitherDirection = false) => {
+    if (!scrollSettledRef.current) {
+      return;
+    }
     if (pageRequestLockRef.current || refreshRequestLockRef.current) {
       return;
     }
+    const viewportHeight = window.innerHeight || 800;
+    executionListRef.current?.querySelectorAll(
+      '[data-page-placeholder="true"]',
+    ).forEach((placeholder) => {
+      const bounds = placeholder.getBoundingClientRect();
+      if (
+        bounds.bottom >= -viewportHeight &&
+        bounds.top <= viewportHeight * 2
+      ) {
+        rehydrateExecutionSegment(
+          placeholder.getAttribute('data-segment-key'),
+        );
+      }
+    });
     const segments = pageSegmentsRef.current;
     const first = segments[0];
     const last = segments[segments.length - 1];
-    const viewportHeight = window.innerHeight || 800;
     const prefetchDistance = Math.max(900, viewportHeight * 1.25);
     const nextSentinel = pageSentinelRef.current;
     const previousSentinel = previousPageSentinelRef.current;
@@ -3155,20 +3317,22 @@ function RunExecutionsPage({ currentUser }) {
     if (!placeholders?.length) {
       return undefined;
     }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            rehydrateExecutionSegment(
-              entry.target.getAttribute('data-segment-key'),
-            );
-          }
-        });
-      },
-      { rootMargin: '800px 0px' },
-    );
-    placeholders.forEach((placeholder) => observer.observe(placeholder));
-    return () => observer.disconnect();
+    if (!scrollSettledRef.current) {
+      return undefined;
+    }
+    const viewportHeight = window.innerHeight || 800;
+    placeholders.forEach((placeholder) => {
+      const bounds = placeholder.getBoundingClientRect();
+      if (
+        bounds.bottom >= -viewportHeight &&
+        bounds.top <= viewportHeight * 2
+      ) {
+        rehydrateExecutionSegment(
+          placeholder.getAttribute('data-segment-key'),
+        );
+      }
+    });
+    return undefined;
   }, [pageSegments, rehydrateExecutionSegment]);
 
   const applyFilters = (filters = draftExecutionFilters) => {
@@ -3179,46 +3343,12 @@ function RunExecutionsPage({ currentUser }) {
 
   useEffect(() => {
     const sentinel = pageSentinelRef.current;
-    if (!sentinel || !nextCursor || pageLoading) {
-      return undefined;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (
-          scrollDirectionRef.current === 'down' &&
-          entries.some((entry) => entry.isIntersecting)
-        ) {
-          void loadExecutionWindow(appliedFilters, nextCursor, 'next');
-        }
-      },
-      { rootMargin: '1500px 0px' },
-    );
-    observer.observe(sentinel);
-    return () => observer.disconnect();
+    return undefined;
   }, [appliedFilters, loadExecutionWindow, nextCursor, pageLoading]);
 
   useEffect(() => {
     const sentinel = previousPageSentinelRef.current;
-    if (!sentinel || !previousCursor || pageLoading) {
-      return undefined;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (
-          scrollDirectionRef.current === 'up' &&
-          entries.some((entry) => entry.isIntersecting)
-        ) {
-          void loadExecutionWindow(
-            appliedFilters,
-            previousCursor,
-            'previous',
-          );
-        }
-      },
-      { rootMargin: '1500px 0px' },
-    );
-    observer.observe(sentinel);
-    return () => observer.disconnect();
+    return undefined;
   }, [appliedFilters, loadExecutionWindow, pageLoading, previousCursor]);
 
   const updateExecution = (executionId, updates) => {
@@ -4774,6 +4904,12 @@ function RunExecutionsPage({ currentUser }) {
                       const someGroupExecutionsSelected =
                         selectedGroupExecutionCount > 0 &&
                         !allGroupExecutionsSelected;
+                      const nextLoadedSegment = pageSegments
+                        .slice(segmentIndex + 1)
+                        .find((candidate) => candidate.loaded);
+                      const spansNextEnvironment =
+                        segment.lastEnvironmentKey === group.key &&
+                        nextLoadedSegment?.firstEnvironmentKey === group.key;
                       return (
                 <Fragment key={group.key}>
                   {precedingShapeKey !== group.shapeKey && (
@@ -4781,7 +4917,18 @@ function RunExecutionsPage({ currentUser }) {
                       <span>{group.shapeLabel}</span>
                     </div>
                   )}
-                  <section className="run-execution-environment">
+                  <section
+                    className={[
+                      'run-execution-environment',
+                      group.continuation
+                        ? 'run-execution-environment-continuation'
+                        : '',
+                      spansNextEnvironment
+                        ? 'run-execution-environment-spans-next'
+                        : '',
+                    ].filter(Boolean).join(' ')}
+                  >
+                    {!group.continuation && (
                     <div className="run-execution-environment-header">
                       <label className="run-execution-environment-select">
                         <input
@@ -4802,19 +4949,7 @@ function RunExecutionsPage({ currentUser }) {
                           }
                         />
                       </label>
-                      <button
-                        className="run-execution-environment-heading"
-                        type="button"
-                        aria-expanded={expandedEnvironments.has(group.key)}
-                        onClick={() =>
-                          toggleSetValue(setExpandedEnvironments, group.key)
-                        }
-                      >
-                        {expandedEnvironments.has(group.key) ? (
-                          <VscChevronDown aria-hidden="true" />
-                        ) : (
-                          <VscChevronRight aria-hidden="true" />
-                        )}
+                      <div className="run-execution-environment-heading">
                         <span className="run-execution-environment-fields">
                           {group.fields.length > 0
                             ? group.fields.map(([name, value]) => (
@@ -4824,17 +4959,9 @@ function RunExecutionsPage({ currentUser }) {
                               ))
                             : <span>{group.label}</span>}
                         </span>
-                        <small>
-                          {group.categories.reduce(
-                            (total, category) =>
-                              total + category.executions.length,
-                            0,
-                          )}{' '}
-                          EXECUTIONS
-                        </small>
-                      </button>
+                      </div>
                     </div>
-                  {expandedEnvironments.has(group.key) && (
+                    )}
                     <div className="run-execution-environment-content">
                       {group.categories.map((category) => (
                         <section
@@ -4843,12 +4970,6 @@ function RunExecutionsPage({ currentUser }) {
                         >
                           <header className="run-execution-category-heading">
                             <h3>{category.name}</h3>
-                            <span>
-                              {category.executions.length}{' '}
-                              {category.executions.length === 1
-                                ? 'TEST CASE'
-                                : 'TEST CASES'}
-                            </span>
                           </header>
                           <div className="run-execution-table-wrap">
                             <table className="run-execution-table">
@@ -5016,7 +5137,6 @@ function RunExecutionsPage({ currentUser }) {
                         </section>
                       ))}
                     </div>
-                  )}
                   </section>
                 </Fragment>
                       );

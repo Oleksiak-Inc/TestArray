@@ -7,7 +7,7 @@ from uuid import uuid4
 import aiofiles
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.orm import Session, aliased, joinedload
 
@@ -64,6 +64,9 @@ from app.database.model.test_execution.execution_revisions import (
     ExecutionRevisions,
 )
 from app.database.model.projects.project_members import ProjectMembers
+from app.database.model.projects.project_permissions import ProjectPermissions
+from app.database.model.projects.project_role_permissions import ProjectRolePermissions
+from app.database.model.projects.project_roles import ProjectRoles
 from app.database.model.test_execution.runs import Runs
 from app.database.model.test_catalog.statuses import Statuses
 from app.database.model.test_catalog.categories import Categories
@@ -83,24 +86,60 @@ class ExecutionService:
         self.db = db
         self.project_permission_queries = ProjectPermissionQueries(db)
 
+    def _execution_permission_exists(self, user_id: int, permission: ProjectPermission):
+        return (
+            select(true())
+            .select_from(ProjectMembers)
+            .join(ProjectRoles, ProjectRoles.id == ProjectMembers.role_id)
+            .join(
+                ProjectRolePermissions,
+                ProjectRolePermissions.role_id == ProjectRoles.id,
+            )
+            .join(
+                ProjectPermissions,
+                ProjectPermissions.id == ProjectRolePermissions.permission_id,
+            )
+            .where(
+                ProjectMembers.project_id == Runs.project_id,
+                ProjectMembers.user_id == user_id,
+                ProjectPermissions.code == permission.code,
+            )
+            .exists()
+        )
+
+    def _authorized_execution_state(
+        self,
+        execution_id: int,
+        user_id: int,
+        permission: ProjectPermission,
+    ):
+        return (
+            self.db.query(Executions, Runs, ExecutionRevisions)
+            .join(Runs, Runs.id == Executions.run_id)
+            .join(
+                ExecutionRevisions,
+                and_(
+                    ExecutionRevisions.execution_id == Executions.id,
+                    ExecutionRevisions.timeline_sequence
+                    == Executions.timeline_sequence,
+                ),
+            )
+            .filter(
+                Executions.id == execution_id,
+                self._execution_permission_exists(user_id, permission),
+            )
+            .with_for_update()
+            .first()
+        )
+
     def get(
         self,
         request: ExecutionGetServiceRequest,
     ) -> list[ExecutionGetResponse]:
-        accessible_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=request.user_id,
-            permission=ProjectPermission.TEST_EXECUTION_READ_SCOPED,
-        )
         creator = aliased(Users)
         starter = aliased(Users)
         assignee = aliased(Users)
         revision_creator = aliased(Users)
-        latest_revision_number = (
-            self.db.query(func.max(ExecutionRevisions.revision_number))
-            .filter(ExecutionRevisions.execution_id == Executions.id)
-            .correlate(Executions)
-            .scalar_subquery()
-        )
         execution_row = (
             self.db.query(
                 Executions,
@@ -125,8 +164,8 @@ class ExecutionService:
                 ExecutionRevisions,
                 and_(
                     ExecutionRevisions.execution_id == Executions.id,
-                    ExecutionRevisions.revision_number
-                    == latest_revision_number,
+                    ExecutionRevisions.timeline_sequence
+                    == Executions.timeline_sequence,
                 ),
             )
             .join(
@@ -137,7 +176,10 @@ class ExecutionService:
             .outerjoin(assignee, assignee.id == ExecutionRevisions.assigned_to)
             .filter(
                 Executions.id == request.execution_id,
-                Runs.project_id.in_(accessible_project_ids),
+                self._execution_permission_exists(
+                    request.user_id,
+                    ProjectPermission.TEST_EXECUTION_READ_SCOPED,
+                ),
             )
             .first()
         )
@@ -320,10 +362,6 @@ class ExecutionService:
         if not request.execution_ids:
             return []
 
-        accessible_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=request.user_id,
-            permission=ProjectPermission.TEST_EXECUTION_READ_SCOPED,
-        )
         selected_status_set_ids = (
             self.db.query(TestCaseVersions.status_set_id)
             .join(
@@ -494,12 +532,6 @@ class ExecutionService:
         starter = aliased(Users)
         assignee = aliased(Users)
         revision_creator = aliased(Users)
-        latest_revision_number = (
-            self.db.query(func.max(ExecutionRevisions.revision_number))
-            .filter(ExecutionRevisions.execution_id == Executions.id)
-            .correlate(Executions)
-            .scalar_subquery()
-        )
         version_is_visible = and_(
             TestSuites.active.is_(True),
             visible_test_suite_filter(
@@ -542,8 +574,8 @@ class ExecutionService:
                 ExecutionRevisions,
                 and_(
                     ExecutionRevisions.execution_id == Executions.id,
-                    ExecutionRevisions.revision_number
-                    == latest_revision_number,
+                    ExecutionRevisions.timeline_sequence
+                    == Executions.timeline_sequence,
                 ),
             )
             .join(
@@ -567,7 +599,10 @@ class ExecutionService:
             )
             .filter(
                 Executions.id.in_(request.execution_ids),
-                Runs.project_id.in_(accessible_project_ids),
+                self._execution_permission_exists(
+                    request.user_id,
+                    ProjectPermission.TEST_EXECUTION_READ_SCOPED,
+                ),
             )
             .all()
         )
@@ -712,8 +747,11 @@ class ExecutionService:
             )
         revision = (
             self.db.query(ExecutionRevisions)
-            .filter(ExecutionRevisions.execution_id == execution.id)
-            .order_by(ExecutionRevisions.revision_number.desc())
+            .filter(
+                ExecutionRevisions.execution_id == execution.id,
+                ExecutionRevisions.timeline_sequence
+                == execution.timeline_sequence,
+            )
             .first()
         )
         if revision is None:
@@ -822,20 +860,29 @@ class ExecutionService:
         self,
         request: ExecutionAssignmentServiceRequest,
     ) -> list[ExecutionAssignmentResponse]:
-        accessible_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=request.user_id,
-            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
-        )
         execution_scope_rows = (
-            self.db.query(Executions.id, Executions.run_id, Runs.project_id)
+            self.db.query(Executions, Runs, ExecutionRevisions)
             .join(Runs, Runs.id == Executions.run_id)
+            .join(
+                ExecutionRevisions,
+                and_(
+                    ExecutionRevisions.execution_id == Executions.id,
+                    ExecutionRevisions.timeline_sequence
+                    == Executions.timeline_sequence,
+                ),
+            )
             .filter(
                 Executions.id.in_(request.execution_ids),
-                Runs.project_id.in_(accessible_project_ids),
+                self._execution_permission_exists(
+                    request.user_id,
+                    ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
+                ),
             )
+            .order_by(Executions.id)
+            .with_for_update()
             .all()
         )
-        if {execution_id for execution_id, _, _ in execution_scope_rows} != set(
+        if {execution.id for execution, _, _ in execution_scope_rows} != set(
             request.execution_ids
         ):
             raise ProjectPermissionDenied(
@@ -843,36 +890,15 @@ class ExecutionService:
             )
 
         run_id_by_execution_id = {
-            execution_id: run_id
-            for execution_id, run_id, _ in execution_scope_rows
+            execution.id: run.id
+            for execution, run, _ in execution_scope_rows
         }
         run_ids = set(run_id_by_execution_id.values())
-        runs = (
-            self.db.query(Runs)
-            .filter(
-                Runs.id.in_(run_ids),
-                Runs.project_id.in_(accessible_project_ids),
-            )
-            .order_by(Runs.id)
-            .with_for_update()
-            .all()
-        )
-        runs_by_id = {run.id: run for run in runs}
-        executions = (
-            self.db.query(Executions)
-            .filter(Executions.id.in_(request.execution_ids))
-            .order_by(Executions.id)
-            .with_for_update()
-            .all()
-        )
-        executions_by_id = {execution.id: execution for execution in executions}
-        if (
-            len(runs_by_id) != len(run_ids)
-            or set(executions_by_id) != set(request.execution_ids)
-        ):
-            raise ProjectPermissionDenied(
-                "One or more executions do not exist or are not accessible."
-            )
+        runs_by_id = {run.id: run for _, run, _ in execution_scope_rows}
+        executions_by_id = {
+            execution.id: execution
+            for execution, _, _ in execution_scope_rows
+        }
 
         selected_rows = [
             (
@@ -881,17 +907,10 @@ class ExecutionService:
             )
             for execution_id in request.execution_ids
         ]
-        latest_revisions = {}
-        for revision in (
-            self.db.query(ExecutionRevisions)
-            .filter(ExecutionRevisions.execution_id.in_(request.execution_ids))
-            .order_by(
-                ExecutionRevisions.execution_id,
-                ExecutionRevisions.revision_number.desc(),
-            )
-            .all()
-        ):
-            latest_revisions.setdefault(revision.execution_id, revision)
+        latest_revisions = {
+            execution.id: revision
+            for execution, _, revision in execution_scope_rows
+        }
 
         for execution, run in selected_rows:
             revision = latest_revisions.get(execution.id)
@@ -956,17 +975,7 @@ class ExecutionService:
                         state[field] = deepcopy(request.assigned_to)
                     else:
                         state[field] = deepcopy(getattr(revision, field))
-                revision_number = (
-                    self.db.query(
-                        func.coalesce(
-                            func.max(ExecutionRevisions.revision_number),
-                            0,
-                        )
-                    )
-                    .filter(ExecutionRevisions.execution_id == execution.id)
-                    .scalar()
-                    + 1
-                )
+                revision_number = revision.revision_number + 1
                 execution.timeline_sequence += 1
                 revision = ExecutionRevisions(
                     execution_id=execution.id,
@@ -1001,51 +1010,16 @@ class ExecutionService:
         self,
         request: ExecutionInvalidateServiceRequest,
     ) -> ExecutionInvalidateResponse:
-        accessible_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=request.user_id,
-            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
+        context = self._authorized_execution_state(
+            request.execution_id,
+            request.user_id,
+            ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
-        run_id = (
-            self.db.query(Executions.run_id)
-            .filter(Executions.id == request.execution_id)
-            .scalar()
-        )
-        if run_id is None:
+        if context is None:
             raise ProjectPermissionDenied(
                 "Execution does not exist or is not accessible."
             )
-        run = (
-            self.db.query(Runs)
-            .filter(
-                Runs.id == run_id,
-                Runs.project_id.in_(accessible_project_ids),
-            )
-            .with_for_update()
-            .first()
-        )
-        if run is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        execution = (
-            self.db.query(Executions)
-            .filter(
-                Executions.id == request.execution_id,
-                Executions.run_id == run.id,
-            )
-            .with_for_update()
-            .first()
-        )
-        if execution is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        current = (
-            self.db.query(ExecutionRevisions)
-            .filter(ExecutionRevisions.execution_id == execution.id)
-            .order_by(ExecutionRevisions.revision_number.desc())
-            .first()
-        )
+        execution, run, current = context
         if current is None:
             raise RuntimeError(f"Execution {execution.id} has no initial revision.")
         if run.started_at is None or current.started_at is None:
@@ -1100,17 +1074,7 @@ class ExecutionService:
                     state[field] = ExecutionState.INVALIDATED
                 else:
                     state[field] = deepcopy(getattr(current, field))
-            revision_number = (
-                self.db.query(
-                    func.coalesce(
-                        func.max(ExecutionRevisions.revision_number),
-                        0,
-                    )
-                )
-                .filter(ExecutionRevisions.execution_id == execution.id)
-                .scalar()
-                + 1
-            )
+            revision_number = current.revision_number + 1
             execution.timeline_sequence += 1
             invalidated_revision = ExecutionRevisions(
                 execution_id=execution.id,
@@ -1134,17 +1098,7 @@ class ExecutionService:
                     state[field] = ExecutionState.NOT_STARTED
                 else:
                     state[field] = None if field != "valid" else True
-            revision_number = (
-                self.db.query(
-                    func.coalesce(
-                        func.max(ExecutionRevisions.revision_number),
-                        0,
-                    )
-                )
-                .filter(ExecutionRevisions.execution_id == replacement.id)
-                .scalar()
-                + 1
-            )
+            revision_number = 1
             replacement.timeline_sequence += 1
             created_revision = ExecutionRevisions(
                 execution_id=replacement.id,
@@ -1217,51 +1171,16 @@ class ExecutionService:
         self,
         request: ExecutionStartServiceRequest,
     ) -> ExecutionStartResponse:
-        accessible_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=request.user_id,
-            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
+        context = self._authorized_execution_state(
+            request.execution_id,
+            request.user_id,
+            ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
-        run_id = (
-            self.db.query(Executions.run_id)
-            .filter(Executions.id == request.execution_id)
-            .scalar()
-        )
-        if run_id is None:
+        if context is None:
             raise ProjectPermissionDenied(
                 "Execution does not exist or is not accessible."
             )
-        run = (
-            self.db.query(Runs)
-            .filter(
-                Runs.id == run_id,
-                Runs.project_id.in_(accessible_project_ids),
-            )
-            .with_for_update()
-            .first()
-        )
-        if run is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        execution = (
-            self.db.query(Executions)
-            .filter(
-                Executions.id == request.execution_id,
-                Executions.run_id == run.id,
-            )
-            .with_for_update()
-            .first()
-        )
-        if execution is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        current = (
-            self.db.query(ExecutionRevisions)
-            .filter(ExecutionRevisions.execution_id == execution.id)
-            .order_by(ExecutionRevisions.revision_number.desc())
-            .first()
-        )
+        execution, run, current = context
         if current is None:
             raise RuntimeError(f"Execution {execution.id} has no initial revision.")
         if run.started_at is None:
@@ -1305,17 +1224,7 @@ class ExecutionService:
                 state[field] = ExecutionState.IN_PROGRESS
             else:
                 state[field] = deepcopy(getattr(current, field))
-        revision_number = (
-            self.db.query(
-                func.coalesce(
-                    func.max(ExecutionRevisions.revision_number),
-                    0,
-                )
-            )
-            .filter(ExecutionRevisions.execution_id == execution.id)
-            .scalar()
-            + 1
-        )
+        revision_number = current.revision_number + 1
         execution.timeline_sequence += 1
         revision = ExecutionRevisions(
             execution_id=execution.id,
@@ -1355,51 +1264,16 @@ class ExecutionService:
         state: str,
         action: str,
     ) -> ExecutionStateTransitionResponse:
-        accessible_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=user_id,
-            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
+        context = self._authorized_execution_state(
+            execution_id,
+            user_id,
+            ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
-        run_id = (
-            self.db.query(Executions.run_id)
-            .filter(Executions.id == execution_id)
-            .scalar()
-        )
-        if run_id is None:
+        if context is None:
             raise ProjectPermissionDenied(
                 "Execution does not exist or is not accessible."
             )
-        run = (
-            self.db.query(Runs)
-            .filter(
-                Runs.id == run_id,
-                Runs.project_id.in_(accessible_project_ids),
-            )
-            .with_for_update()
-            .first()
-        )
-        if run is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        execution = (
-            self.db.query(Executions)
-            .filter(
-                Executions.id == execution_id,
-                Executions.run_id == run.id,
-            )
-            .with_for_update()
-            .first()
-        )
-        if execution is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        current = (
-            self.db.query(ExecutionRevisions)
-            .filter(ExecutionRevisions.execution_id == execution.id)
-            .order_by(ExecutionRevisions.revision_number.desc())
-            .first()
-        )
+        execution, run, current = context
         if current is None:
             raise RuntimeError(f"Execution {execution.id} has no initial revision.")
         if run.started_at is None:
@@ -1445,14 +1319,7 @@ class ExecutionService:
                 revision_state[field] = state
             else:
                 revision_state[field] = deepcopy(getattr(current, field))
-        revision_number = (
-            self.db.query(
-                func.coalesce(func.max(ExecutionRevisions.revision_number), 0)
-            )
-            .filter(ExecutionRevisions.execution_id == execution.id)
-            .scalar()
-            + 1
-        )
+        revision_number = current.revision_number + 1
         execution.timeline_sequence += 1
         revision = ExecutionRevisions(
             execution_id=execution.id,
@@ -1508,51 +1375,16 @@ class ExecutionService:
         self,
         request: ExecutionUpdateServiceRequest,
     ) -> ExecutionUpdateResponse:
-        accessible_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=request.user_id,
-            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
+        context = self._authorized_execution_state(
+            request.execution_id,
+            request.user_id,
+            ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
-        run_id = (
-            self.db.query(Executions.run_id)
-            .filter(Executions.id == request.execution_id)
-            .scalar()
-        )
-        if run_id is None:
+        if context is None:
             raise ProjectPermissionDenied(
                 "Execution does not exist or is not accessible."
             )
-        run = (
-            self.db.query(Runs)
-            .filter(
-                Runs.id == run_id,
-                Runs.project_id.in_(accessible_project_ids),
-            )
-            .with_for_update()
-            .first()
-        )
-        if run is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        execution = (
-            self.db.query(Executions)
-            .filter(
-                Executions.id == request.execution_id,
-                Executions.run_id == run.id,
-            )
-            .with_for_update()
-            .first()
-        )
-        if execution is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        current = (
-            self.db.query(ExecutionRevisions)
-            .filter(ExecutionRevisions.execution_id == execution.id)
-            .order_by(ExecutionRevisions.revision_number.desc())
-            .first()
-        )
+        execution, run, current = context
         if current is None:
             raise RuntimeError(f"Execution {execution.id} has no initial revision.")
         if run.started_at is None:
@@ -1707,17 +1539,7 @@ class ExecutionService:
                     state[field] = deepcopy(changes[field])
                 else:
                     state[field] = deepcopy(getattr(current, field))
-            revision_number = (
-                self.db.query(
-                    func.coalesce(
-                        func.max(ExecutionRevisions.revision_number),
-                        0,
-                    )
-                )
-                .filter(ExecutionRevisions.execution_id == execution.id)
-                .scalar()
-                + 1
-            )
+            revision_number = current.revision_number + 1
             execution.timeline_sequence += 1
             revision = ExecutionRevisions(
                 execution_id=execution.id,
@@ -1754,51 +1576,16 @@ class ExecutionService:
         self,
         request: ExecutionCompleteServiceRequest,
     ) -> ExecutionCompleteResponse:
-        accessible_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=request.user_id,
-            permission=ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
+        context = self._authorized_execution_state(
+            request.execution_id,
+            request.user_id,
+            ProjectPermission.TEST_EXECUTION_WRITE_SCOPED,
         )
-        run_id = (
-            self.db.query(Executions.run_id)
-            .filter(Executions.id == request.execution_id)
-            .scalar()
-        )
-        if run_id is None:
+        if context is None:
             raise ProjectPermissionDenied(
                 "Execution does not exist or is not accessible."
             )
-        run = (
-            self.db.query(Runs)
-            .filter(
-                Runs.id == run_id,
-                Runs.project_id.in_(accessible_project_ids),
-            )
-            .with_for_update()
-            .first()
-        )
-        if run is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        execution = (
-            self.db.query(Executions)
-            .filter(
-                Executions.id == request.execution_id,
-                Executions.run_id == run.id,
-            )
-            .with_for_update()
-            .first()
-        )
-        if execution is None:
-            raise ProjectPermissionDenied(
-                "Execution does not exist or is not accessible."
-            )
-        current = (
-            self.db.query(ExecutionRevisions)
-            .filter(ExecutionRevisions.execution_id == execution.id)
-            .order_by(ExecutionRevisions.revision_number.desc())
-            .first()
-        )
+        execution, run, current = context
         if current is None:
             raise RuntimeError(f"Execution {execution.id} has no initial revision.")
         if run.started_at is None or current.started_at is None:
@@ -1838,17 +1625,7 @@ class ExecutionService:
                 state[field] = ExecutionState.COMPLETED
             else:
                 state[field] = deepcopy(getattr(current, field))
-        revision_number = (
-            self.db.query(
-                func.coalesce(
-                    func.max(ExecutionRevisions.revision_number),
-                    0,
-                )
-            )
-            .filter(ExecutionRevisions.execution_id == execution.id)
-            .scalar()
-            + 1
-        )
+        revision_number = current.revision_number + 1
         execution.timeline_sequence += 1
         revision = ExecutionRevisions(
             execution_id=execution.id,
@@ -1889,42 +1666,33 @@ class ExecutionService:
         self,
         request: ExecutionHistoryQueryServiceRequest,
     ) -> list[ExecutionHistoryResponse]:
-        accessible_project_ids = self.project_permission_queries.projects_with_permission(
-            user_id=request.user_id,
-            permission=ProjectPermission.TEST_EXECUTION_READ_SCOPED,
-        )
-        accessible_execution_ids = {
-            execution_id
-            for (execution_id,) in (
-                self.db.query(Executions.id)
-                .join(Runs, Runs.id == Executions.run_id)
-                .filter(
-                    Executions.id.in_(request.execution_ids),
-                    Runs.project_id.in_(accessible_project_ids),
-                )
-                .all()
-            )
-        }
-        if accessible_execution_ids != set(request.execution_ids):
-            raise ProjectPermissionDenied(
-                "One or more executions do not exist or are not accessible."
-            )
-
         actor = aliased(Users)
         rows = (
             self.db.query(ExecutionRevisions, actor)
+            .join(Executions, Executions.id == ExecutionRevisions.execution_id)
+            .join(Runs, Runs.id == Executions.run_id)
             .join(actor, actor.id == ExecutionRevisions.created_by)
             .filter(
-                ExecutionRevisions.execution_id.in_(request.execution_ids)
+                ExecutionRevisions.execution_id.in_(request.execution_ids),
+                self._execution_permission_exists(
+                    request.user_id,
+                    ProjectPermission.TEST_EXECUTION_READ_SCOPED,
+                ),
             )
             .order_by(
                 ExecutionRevisions.execution_id,
                 ExecutionRevisions.revision_number,
             )
-            .offset(request.offset)
-            .limit(request.limit)
             .all()
         )
+        accessible_execution_ids = {
+            revision.execution_id for revision, _ in rows
+        }
+        if accessible_execution_ids != set(request.execution_ids):
+            raise ProjectPermissionDenied(
+                "One or more executions do not exist or are not accessible."
+            )
+        rows = rows[request.offset:request.offset + request.limit]
         if not rows:
             return []
 

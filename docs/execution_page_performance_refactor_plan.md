@@ -15,9 +15,8 @@ are therefore not needed until that wizard request.
 This refactor will:
 
 1. Return only execution-row fields from the list query.
-2. Load an initial target of about 75 matching executions, without splitting
-   an environment group across responses.
-3. Load subsequent groups as the user scrolls.
+2. Load an initial page of about 75 matching executions.
+3. Load subsequent execution pages as the user scrolls.
 4. Provide whole-run filter options independently of the paged rows.
 5. Apply filters only when the user explicitly presses **Apply**.
 6. Load analytics only when they are needed, without holding up the list.
@@ -30,7 +29,7 @@ on-demand detail request or move wizard behavior into the list API.
 
 The backend and frontend flow described here has been implemented. The
 execution page now loads a run summary, whole-run filter options/counts, and
-compact group-paged rows; it applies row filters on **Apply**, retains one
+compact streamed rows; it applies row filters on **Apply**, retains one
 nearby set of page segments, and uses measured-height placeholders for
 off-screen segments whose row data has been evicted. Environment-frame
 checkboxes select the complete group; selected IDs persist independently of
@@ -75,7 +74,7 @@ run-scoped execution query endpoints:
 | Endpoint | Purpose | Result scope |
 |---|---|---|
 | `POST /runs/{run_id}/execution-filters/query` | Return the filter options and run-wide progress counts. | All executions the caller may see in this run; option payload contains only filter metadata. |
-| `POST /runs/{run_id}/executions/query` | Return compact list rows matching the submitted filters. | One active window of complete environment groups, with bidirectional keyset cursors. |
+| `POST /runs/{run_id}/executions/query` | Return compact list rows matching the submitted filters. | One bounded window of executions, with bidirectional keyset cursors. |
 | `POST /runs/{run_id}/executions/refresh` | Recheck visibility and refresh only currently loaded rows whose revision changed. | IDs in the request only; never scans/returns the whole run. |
 | `POST /executions/get` | Load full wizard data for an execution. | One execution, only when opened. |
 
@@ -210,49 +209,31 @@ returned. A total filtered count is optional: do not add a costly count query
 solely for a label if the UI can report the active window and whether more
 groups are available.
 
-### Environment-group pagination
+### Execution streaming pagination
 
-The page target is a **target row count**, not a maximum. An environment
-group is identified by the same logical fields as the current frontend
-`environmentKey`: environment-shape identity plus canonical environment JSON.
-The backend must define canonicalization once and use it for grouping,
-filter-option IDs, equality, ordering, and cursor continuation.
+The page size is a strict row limit, not an environment-group target. Large
+environment groups can therefore span multiple response pages. The backend
+returns up to `target_size` executions per page (default 75).
 
-For each page:
+Order executions by environment shape, environment JSON text, and execution
+ID so executions from one environment remain adjacent during streaming.
+Use composite keyset pagination, not row offsets or group materialization.
+Support both next-window and previous-window navigation. The cursor binds the
+run ID, normalized filter fingerprint, ordering version, direction, and the
+environment-shape/environment/execution key at the page boundary. Reject a cursor used with a
+different run, direction, or filter set. Re-check authorization on every page.
+The frontend starts edge pagination only after scrolling is stationary for
+20 ms. Requests are not queued or started repeatedly while scrolling.
+Loaded segments use a three-page sliding window; when an edge page is added,
+the opposite edge is replaced by a measured-height placeholder. Scroll-back
+rehydrates placeholders at their original page positions.
+An opaque, integrity-protected cursor is preferred; it is a continuation
+token, not a permission token.
 
-1. Apply run visibility and all submitted filters before grouping.
-2. Find groups after the cursor in a deterministic order, with the matching
-   execution count for each group.
-3. Add complete groups until the cumulative row count reaches or exceeds the
-   target size (default 75).
-4. If the first eligible group alone exceeds the target, return that whole
-   group. Never split one group between pages.
-5. Fetch and serialize compact rows for the selected groups only.
-6. Return a cursor positioned after the last complete group returned.
-
-This permits a response larger than 100 when a single environment group is
-large. The API should impose a reasonable maximum number of groups/rows only
-as an operational safety limit; if that safety limit would split a group,
-return the whole group or report an explicit limit error rather than silently
-breaking the grouping guarantee.
-
-Use keyset pagination over stable group sort keys, not a row offset. Support
-both next-window and previous-window navigation so the frontend can bound its
-row memory while retaining normal scroll-back behavior. The cursor should
-bind the run ID, canonical filter fingerprint, ordering version, direction,
-and boundary group key. Reject a cursor used with a different run, ordering,
-direction, or filter set. Re-check authorization on every page. An opaque,
-integrity-protected cursor is preferred; it is a continuation token, not a
-permission token.
-
-Ordering must be deterministic across requests. A recommended order is
-environment-shape ID (with a defined null position), canonical environment
-JSON, then stable row ordering within each group (case name, then execution
-ID). The frontend must preserve the server's group order across appended
-windows in both directions. This may differ slightly from the current display-label ordering; if
-the exact current order is important, specify and implement it as a stable
-sort key rather than relying on localized display labels or hidden-field
-preferences.
+Ordering is deterministic by environment shape, environment JSON text, and
+execution ID. The frontend preserves server
+order across appended and prepended pages and groups the returned executions
+only for presentation.
 
 Concurrent edits can change an execution's environment and therefore move
 it between groups. Ordinary assignment/start/completion changes do not move
@@ -270,11 +251,10 @@ The frontend stores page segments in cursor order. Each loaded segment has
 compact row objects; when it is far outside the viewport, release those row
 objects but retain its execution IDs, cursor metadata, and measured height in
 a placeholder. Keep adjacent page rows rendered while fetching and appending
-or prepending the next complete environment groups. Rehydrate a placeholder
-when it approaches the viewport, before its rows are needed. Apply the same
-behavior in both scroll directions and preserve scroll anchoring when pages
-are prepended or replaced. A complete environment group can make a page
-larger than the target of 75 rows.
+or prepending the next page. Rehydrate a placeholder when it approaches the
+viewport, before its rows are needed. Apply the same behavior in both scroll
+directions and preserve scroll anchoring when pages are prepended or replaced.
+A large environment group can span multiple pages.
 
 Add a lightweight refresh request for only the IDs currently retained in
 memory. For each requested ID, the client sends the last known revision
@@ -285,8 +265,7 @@ then returns:
 - A compact refreshed row only for visible IDs whose latest revision number
   differs from the submitted value.
 
-The request is bounded to the active in-memory window (including any
-environment-group overflow); reject oversized batches or split them into
+The request is bounded to the active in-memory window; reject oversized batches or split them into
 bounded requests. The server derives the caller from the validated session,
 checks every requested execution belongs to the path's run, and applies
 `TEST_EXECUTION_READ` plus `TEST_EXECUTION_READ_SCOPED`. Never trust a client
@@ -384,19 +363,18 @@ Check query plans and indexes for run ID, execution-to-version, category and
 suite joins, and latest revision lookup. Do not add indexes based only on
 assumption; confirm with representative query plans.
 
-### 4. Implement filtered group pages
+### 4. Implement filtered execution pages
 
 Build the row query from the same access-scoped latest-revision relation.
-Apply filters in the database before selecting page groups. Query group keys
-and counts first, determine the complete set of groups for the target, then
-load compact row projections for those groups. Do not materialize every
-execution and version into Python to find the page boundary.
+Apply filters in the database before pagination. Query at most
+`target_size` compact row projections after a composite environment/execution
+cursor boundary.
+Do not materialize all matching executions or environment groups into Python.
 
-Return every matching execution in each selected environment group. Ensure
-count selection and row retrieval use identical filter predicates and
-visibility rules. Add deterministic ordering for groups and rows. Validate
-cursor/run/filter binding and return explicit validation errors for malformed
-or stale tokens.
+Return a strict bounded page of matching executions. Ensure page retrieval
+uses the same filter predicates and visibility rules as filter options.
+Validate cursor/run/filter binding and return explicit validation errors for
+malformed or stale tokens.
 
 ### 5. Preserve the existing detail path
 
@@ -422,8 +400,8 @@ explicit state:
 - Filter option data and its loading/error state.
 - Draft filter state, edited in the filter panel.
 - Applied filter state, used by all row queries.
-- One ordered active window of environment groups/compact rows, targeting
-  about 75 executions with whole-group overflow permitted.
+- One ordered active window of compact execution rows, limiting each page
+  to about 75 executions.
 - Previous/next cursors and lightweight window boundary/scroll metadata;
   do not retain all fetched row objects in memory.
 - Initial-window loading, direction-specific page loading, and pagination
@@ -497,7 +475,7 @@ Place `IntersectionObserver` sentinels before and after the retained page
 segments. When an adjacent sentinel enters the prefetch threshold:
 
 - Request the next window only if `hasMore` and no page request is active.
-- Append/prepend complete groups in server order; de-duplicate by execution
+- Append/prepend execution pages in server order; de-duplicate by execution
   ID.
 - Keep each segment's measured height and render a same-height placeholder
   after releasing its row data.
@@ -578,7 +556,7 @@ Add backend contract and service tests alongside implementation:
 - Verify filter options/counts cover the authorized run without returning
   wizard-only fields, including for an empty run.
 - Verify literal case-name filtering, caller-specific running/ready behavior,
-  complete environment groups, cursor binding/rejection, and both paging
+  strict page limits, cursor binding/rejection, and both paging
   directions.
 - Verify targeted refresh reports changed visible rows, omits inaccessible
   IDs, rejects cross-run IDs/oversized batches, and never requires a whole-run
@@ -612,9 +590,9 @@ database fixtures; do not make test success depend on live polling intervals.
 3. Implement and manually validate filter options, whole-run counts, access
    checks, and empty-run behavior. Document that options/counts are a
    point-in-time view and are not continuously refreshed by row polling.
-4. Implement the filtered compact-row query and complete-group bidirectional
-   keyset paging. Validate group overflow, exact-target boundaries, no-split
-   behavior, filter-bound cursor rejection, and page-boundary behavior.
+4. Implement the filtered compact-row query and strict execution-row
+   bidirectional keyset paging. Validate exact page boundaries,
+   filter-bound cursor rejection, and page-boundary behavior.
 5. Implement targeted refresh for the active window. Validate newer-revision
    replacement, inaccessible/deleted row removal, whole-run access loss,
    oversized request handling, and refresh after wizard updates.
@@ -643,8 +621,8 @@ database fixtures; do not make test success depend on live polling intervals.
 
 ## Acceptance criteria
 
-- The first response targets 75 matching rows but returns complete
-  environment groups, including a group larger than the target.
+- The first response returns at most 75 matching rows, even when they belong
+  to one environment group.
 - The frontend retains only nearby page-segment rows in memory; distant
   segment rows are evicted while measured-height placeholders remain.
 - Next/previous pages are appended/prepended before the user reaches an edge,
@@ -657,8 +635,8 @@ database fixtures; do not make test success depend on live polling intervals.
   page in that result set.
 - Changing draft filters does not change current rows; Apply starts a new
   result set and Clear applies the unfiltered set.
-- Cursor continuation cannot split environment groups, duplicate rows, or be
-  reused with a different run/filter set or direction; previous and next
+- Cursor continuation cannot duplicate rows or be reused with a different
+  run/filter set or direction; previous and next
   windows work while preserving scroll position.
 - Filter options and compact execution content require execution-read
   permissions only; linked test-case-version content is available without a
@@ -685,10 +663,10 @@ database fixtures; do not make test success depend on live polling intervals.
 |---|---|
 | Filter options or linked execution content conflict with catalog permissions. | Treat linked test-case-version content as part of execution-read authorization; do not require catalog-read permission for the associated snapshot. Continue to require catalog permissions for unrelated catalog endpoints. |
 | JSON environment identity differs between frontend and PostgreSQL. | Make the server authoritative for canonical group IDs and return those IDs in both options and rows. |
-| A large environment group exceeds the expected payload. | Treat 75 as a target; monitor oversized groups and document the no-split tradeoff. |
+| A large environment group exceeds the expected payload. | Stream it across strict 75-row pages; do not return the whole group at once. |
 | Filter or membership changes make a cursor inconsistent. | Bind cursors to run and normalized filters; reset pagination after filter or grouping changes. |
 | Regex option search accidentally filters rows or reaches the backend. | Keep regex state local to option controls; send only selected IDs/values and the literal test-case-name row filter. |
-| Users expect Select All to include unloaded matches. | Remove page-wide Select All; provide a checkbox for each complete environment frame and preserve its selected execution IDs while row data is unloaded. |
+| Users expect Select All to include unloaded matches. | Remove page-wide Select All; provide frame-level selection for loaded rows and preserve explicit selected execution IDs independently of unloaded data. |
 | Rows update while a user is scrolling or the viewer loses access. | Poll only active-window IDs, recheck authorization, replace changed compact rows in place, remove inaccessible rows, and accept documented eventual consistency between refreshes. |
 | Polling creates avoidable backend/logger load. | Bound each request to the active window, prevent overlapping polls, suspend while hidden, back off on failure, and choose the interval from measured load. |
 | Bounded row memory disrupts scroll position or selection. | Use bidirectional group cursors, measured-height page placeholders, prefetch/rehydration before viewport edges, and selected-ID state independent of loaded rows. |

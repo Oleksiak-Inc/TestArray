@@ -3277,7 +3277,7 @@ App {
 
 .run-execution-window-pages {
   display: grid;
-  gap: 8px;
+  gap: 0;
 }
 
 .run-execution-page-segment {
@@ -3293,6 +3293,29 @@ App {
 .run-execution-environment {
   border: 1px solid #9da5ac;
   background: #fff;
+}
+
+.run-execution-environment-continuation {
+  border-top: 0;
+}
+
+.run-execution-environment-spans-next {
+  border-bottom: 0;
+}
+
+.run-execution-environment-continuation.run-execution-environment-spans-next {
+  border-top: 0;
+  border-bottom: 0;
+}
+
+.run-execution-environment-continuation
+  > .run-execution-environment-content {
+  padding-top: 0;
+}
+
+.run-execution-environment-spans-next
+  > .run-execution-environment-content {
+  padding-bottom: 0;
 }
 
 .run-execution-environment-header {
